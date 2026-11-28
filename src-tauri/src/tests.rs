@@ -1,5 +1,7 @@
 use crate::{
-    history, plugins,
+    history,
+    locale::Locale,
+    plugins,
     workflow::{self, NodeRun, NodeStatus, RunIdentity, RunStatus, WorkflowRun},
 };
 use axum::{
@@ -201,7 +203,7 @@ async fn mock_mcp(
 fn test_plugins(directory: &Path, url: &str) {
     let skill_package =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/plugins/code-review");
-    plugins::install(directory, &skill_package).unwrap();
+    plugins::install(directory, &skill_package, Locale::En).unwrap();
     for server in ["left", "right"] {
         let package = tempfile::tempdir().unwrap();
         fs::write(
@@ -225,7 +227,7 @@ fn test_plugins(directory: &Path, url: &str) {
             .to_string(),
         )
         .unwrap();
-        plugins::install(directory, package.path()).unwrap();
+        plugins::install(directory, package.path(), Locale::En).unwrap();
     }
 }
 
@@ -267,6 +269,10 @@ fn test_run(request: &workflow::WorkflowRequest) -> WorkflowRun {
 }
 
 async fn run_request(value: Value, directory: &Path) -> WorkflowRun {
+    run_request_in_locale(value, directory, Locale::ZhCn).await
+}
+
+async fn run_request_in_locale(value: Value, directory: &Path, locale: Locale) -> WorkflowRun {
     let request = serde_json::from_value(value).unwrap();
     let mut run = test_run(&request);
     workflow::execute(
@@ -274,6 +280,7 @@ async fn run_request(value: Value, directory: &Path) -> WorkflowRun {
         directory,
         &mut run,
         &CancellationToken::new(),
+        locale,
         |_, _| {},
     )
     .await;
@@ -369,17 +376,19 @@ async fn workflow_rejects_cycles_and_uninstalled_plugins_before_model_requests()
         .as_array_mut()
         .unwrap()
         .push(json!({ "source": "agent-2", "target": "agent-1" }));
-    let result = run_request(request.clone(), directory.path()).await;
-    assert_eq!(result.summary.status, RunStatus::Failed);
-    assert!(result.error.unwrap().contains("环路"));
-    assert!(result
-        .nodes
-        .iter()
-        .all(|node| node.status == NodeStatus::Skipped));
+    for (locale, diagnostic) in [(Locale::En, "contains a cycle"), (Locale::ZhCn, "环路")] {
+        let result = run_request_in_locale(request.clone(), directory.path(), locale).await;
+        assert_eq!(result.summary.status, RunStatus::Failed);
+        assert!(result.error.unwrap().contains(diagnostic));
+        assert!(result
+            .nodes
+            .iter()
+            .all(|node| node.status == NodeStatus::Skipped));
+    }
 
     request["edges"].as_array_mut().unwrap().pop();
     test_plugins(directory.path(), &services.url);
-    plugins::uninstall(directory.path(), "code-review").unwrap();
+    plugins::uninstall(directory.path(), "code-review", Locale::En).unwrap();
     let result = run_request(request, directory.path()).await;
     assert_eq!(result.summary.status, RunStatus::Failed);
     assert!(result.error.unwrap().contains("code-review"));
@@ -435,6 +444,7 @@ fn start_run(
             &directory.join("plugins"),
             &mut run,
             &cancellation,
+            Locale::En,
             |run, index| {
                 assert!(
                     run.nodes
@@ -563,7 +573,7 @@ async fn cancellation_keeps_completed_nodes_and_history() {
     assert_eq!(services.requests.model.lock().unwrap().len(), 2);
 
     let runs = directory.path().join("runs");
-    let saved = history::read(&runs, RUN_ID, None).unwrap();
+    let saved = history::read(&runs, RUN_ID, None, Locale::En).unwrap();
     assert_eq!(saved.summary.status, RunStatus::Cancelled);
     assert_eq!(saved.nodes[2].result.as_ref().unwrap().output, "快分支结果");
     let contents = fs::read_to_string(runs.join(format!("{RUN_ID}.json"))).unwrap();
@@ -578,8 +588,8 @@ async fn cancellation_keeps_completed_nodes_and_history() {
         history::save(&runs, &saved, false).unwrap_err().kind(),
         std::io::ErrorKind::AlreadyExists
     );
-    assert!(history::delete(&runs, "../escape").is_err());
-    history::delete(&runs, RUN_ID).unwrap();
+    assert!(history::delete(&runs, "../escape", Locale::En).is_err());
+    history::delete(&runs, RUN_ID, Locale::En).unwrap();
     assert!(history::list(&runs, None).unwrap().runs.is_empty());
 }
 
@@ -609,7 +619,7 @@ async fn failure_stops_pending_branches_and_redacts_connection_details() {
     assert!(error.contains("test failure"));
     assert!(!error.contains("model-secret-for-test"));
     assert_eq!(services.requests.model.lock().unwrap().len(), 3);
-    let saved = history::read(&directory.path().join("runs"), RUN_ID, None).unwrap();
+    let saved = history::read(&directory.path().join("runs"), RUN_ID, None, Locale::En).unwrap();
     assert_eq!(saved.nodes[3].error.as_deref(), Some(error));
 }
 
@@ -632,7 +642,7 @@ async fn unfinished_history_is_reopened_as_interrupted() {
     );
     task.abort();
     assert!(matches!(task.await, Err(error) if error.is_cancelled()));
-    let restored = history::read(&runs, RUN_ID, None).unwrap();
+    let restored = history::read(&runs, RUN_ID, None, Locale::En).unwrap();
     assert_eq!(restored.summary.status, RunStatus::Interrupted);
     assert_eq!(restored.nodes[0].status, NodeStatus::Completed);
     assert_eq!(restored.nodes[1].status, NodeStatus::Interrupted);
@@ -727,7 +737,8 @@ async fn meeting_example_runs_both_routes_and_reopens_the_selected_branch() {
             .as_str()
             .unwrap()
             .contains("JSON Schema"));
-        let saved = history::read(&directory.path().join("runs"), RUN_ID, None).unwrap();
+        let saved =
+            history::read(&directory.path().join("runs"), RUN_ID, None, Locale::En).unwrap();
         assert_eq!(
             saved.nodes[3].selected_branch,
             Some(if selected {

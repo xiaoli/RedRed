@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { Copy, Trash2, X } from 'lucide-react';
+import { useMessages } from '../lib/i18n';
 import type { Workflow } from '../types';
+import { LanguageSelect } from './LanguageSelect';
 
 interface WorkflowDialogProps {
   workflow?: Workflow;
@@ -13,6 +15,7 @@ interface WorkflowDialogProps {
 const button = 'inline-flex items-center gap-1.5 rounded-md px-3 py-2 text-sm font-medium';
 
 export function WorkflowDialog({ workflow, onClose, onSave, onCopy, onDelete }: WorkflowDialogProps) {
+  const { common, workflows } = useMessages();
   const dialog = useRef<HTMLDialogElement>(null);
   const nameField = useRef<HTMLInputElement>(null);
   const [name, setName] = useState(workflow?.metadata.name ?? '');
@@ -34,39 +37,42 @@ export function WorkflowDialog({ workflow, onClose, onSave, onCopy, onDelete }: 
     >
       <header className="flex items-center justify-between gap-3 border-b border-gray-200 px-5 py-4">
         <h2 id="manage-workflow-title" className="font-semibold text-gray-900">
-          {confirmDelete ? '删除工作流' : workflow ? '管理工作流' : '新建工作流'}
+          {confirmDelete ? workflows.deleteHeading : workflow ? workflows.manage : workflows.new}
         </h2>
-        <button type="button" aria-label="关闭工作流对话框" onClick={onClose} className="rounded-md p-1 text-gray-600 hover:bg-gray-100">
-          <X className="h-5 w-5" />
-        </button>
+        <div className="flex items-center gap-2">
+          <LanguageSelect />
+          <button type="button" aria-label={workflows.closeDialog} onClick={onClose} className="rounded-md p-1 text-gray-600 hover:bg-gray-100">
+            <X className="h-5 w-5" />
+          </button>
+        </div>
       </header>
       {confirmDelete ? (
         <div className="space-y-5 p-5">
-          <p className="break-words text-sm text-gray-700">删除「{workflow?.metadata.name}」？</p>
+          <p className="break-words text-sm text-gray-700">{workflows.deleteName(workflow?.metadata.name ?? '')}</p>
           <footer className="flex justify-end gap-2">
-            <button type="button" onClick={() => setConfirmDelete(false)} className={button + ' text-gray-700 hover:bg-gray-100'}>返回</button>
-            <button type="button" onClick={onDelete} className={button + ' bg-red-600 text-white hover:bg-red-700'}>确认删除</button>
+            <button type="button" onClick={() => setConfirmDelete(false)} className={button + ' text-gray-700 hover:bg-gray-100'}>{common.back}</button>
+            <button type="button" onClick={onDelete} className={button + ' bg-red-600 text-white hover:bg-red-700'}>{common.confirmDelete}</button>
           </footer>
         </div>
       ) : (
         <form onSubmit={(event) => { event.preventDefault(); if (name.trim()) onSave(name); }} className="space-y-5 p-5">
           <label className="block space-y-1.5 text-sm font-medium text-gray-700">
-            <span>工作流名称</span>
-            <input ref={nameField} value={name} onChange={(event) => setName(event.target.value)} required placeholder="例如：每周会议纪要" className="w-full rounded-md border border-gray-300 px-3 py-2" />
+            <span>{workflows.name}</span>
+            <input ref={nameField} value={name} onChange={(event) => setName(event.target.value)} required placeholder={workflows.namePlaceholder} className="w-full rounded-md border border-gray-300 px-3 py-2" />
           </label>
           <footer className="flex flex-wrap items-center gap-1.5">
             {workflow && (
               <>
                 <button type="button" onClick={onCopy} className={button + ' text-gray-700 hover:bg-gray-100'}>
-                  <Copy className="h-4 w-4" /> 复制
+                  <Copy className="h-4 w-4" /> {common.copy}
                 </button>
                 <button type="button" onClick={() => setConfirmDelete(true)} className={button + ' text-red-700 hover:bg-red-50'}>
-                  <Trash2 className="h-4 w-4" /> 删除
+                  <Trash2 className="h-4 w-4" /> {common.delete}
                 </button>
               </>
             )}
             <button type="submit" disabled={!name.trim() || name.trim() === workflow?.metadata.name} className={button + ' ml-auto bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50'}>
-              {workflow ? '重命名' : '创建'}
+              {workflow ? common.rename : common.create}
             </button>
           </footer>
         </form>

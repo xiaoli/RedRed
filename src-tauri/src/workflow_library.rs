@@ -1,3 +1,4 @@
+use crate::locale::Locale;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -44,7 +45,12 @@ pub fn read(directory: &Path) -> io::Result<Library> {
         .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))
 }
 
-pub fn save(directory: &Path, revision: u32, contents: Contents) -> io::Result<u32> {
+pub fn save(
+    directory: &Path,
+    revision: u32,
+    contents: Contents,
+    locale: Locale,
+) -> io::Result<u32> {
     fs::create_dir_all(directory)?;
     // The lock has a stable path while each successful save atomically replaces the JSON file.
     let lock = File::options()
@@ -56,13 +62,19 @@ pub fn save(directory: &Path, revision: u32, contents: Contents) -> io::Result<u
     lock.lock()?;
     if read(directory)?.revision != revision {
         return Err(io::Error::other(
-            "另一个窗口已更新工作流列表。请导出未保存的工作流，再重新打开 RedRed。",
+            locale.text(
+                "Another window updated the workflow library. Export any unsaved workflows, then reopen RedRed.",
+                "另一个窗口已更新工作流列表。请导出未保存的工作流，再重新打开 RedRed。",
+            ),
         ));
     }
 
-    let revision = revision
-        .checked_add(1)
-        .ok_or_else(|| io::Error::other("工作流列表的保存次数已达上限"))?;
+    let revision = revision.checked_add(1).ok_or_else(|| {
+        io::Error::other(locale.text(
+            "The workflow library has reached its revision limit.",
+            "工作流列表的保存次数已达上限",
+        ))
+    })?;
     let library = Library { revision, contents };
     let mut file = tempfile::NamedTempFile::new_in(directory)?;
     {
@@ -97,14 +109,17 @@ mod tests {
             workflows: vec![workflow.clone()],
         };
         assert_eq!(read(directory.path()).unwrap().revision, 0);
-        assert_eq!(save(directory.path(), 0, contents).unwrap(), 1);
-        assert!(save(directory.path(), 0, Contents::default()).is_err());
+        assert_eq!(save(directory.path(), 0, contents, Locale::En).unwrap(), 1);
+        assert!(save(directory.path(), 0, Contents::default(), Locale::En).is_err());
         let library = read(directory.path()).unwrap();
         assert_eq!(library.revision, 1);
         assert_eq!(library.contents.selection.unwrap().id, "workflow-1");
         assert_eq!(library.contents.workflows, [workflow]);
 
-        assert_eq!(save(directory.path(), 1, Contents::default()).unwrap(), 2);
+        assert_eq!(
+            save(directory.path(), 1, Contents::default(), Locale::En).unwrap(),
+            2
+        );
         assert!(read(directory.path())
             .unwrap()
             .contents
@@ -118,7 +133,7 @@ mod tests {
         let path = directory.path().join(FILE_NAME);
         fs::write(&path, "{").unwrap();
         assert_eq!(
-            save(directory.path(), 0, Contents::default())
+            save(directory.path(), 0, Contents::default(), Locale::En)
                 .unwrap_err()
                 .kind(),
             ErrorKind::InvalidData

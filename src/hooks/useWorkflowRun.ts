@@ -1,12 +1,13 @@
 import { useRef, useState } from 'react';
 import { cancelWorkflow, executeWorkflow } from '../lib/api';
+import { LocalizedError, asError, errorText } from '../lib/i18n';
 import { createId } from '../lib/workflowFile';
 import type { Workflow, WorkflowRun } from '../types';
 
 export function useWorkflowRun() {
   const activeId = useRef<string | null>(null);
   const [run, setRun] = useState<WorkflowRun | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<Error | null>(null);
   const [historyError, setHistoryError] = useState<string | null>(null);
   const [canCancel, setCanCancel] = useState(false);
   const [cancelling, setCancelling] = useState(false);
@@ -51,7 +52,8 @@ export function useWorkflowRun() {
       setHistoryError(result.historyError);
     } catch (problem) {
       setRun(null);
-      setError(problem instanceof Error ? problem.message : String(problem));
+      const error = asError(problem);
+      setError(new LocalizedError((messages) => messages.run.startError(errorText(error, messages))));
     } finally {
       activeId.current = null;
       setCanCancel(false);
@@ -68,7 +70,8 @@ export function useWorkflowRun() {
       await cancelWorkflow(id);
     } catch (problem) {
       if (activeId.current !== id) return;
-      setError('无法取消运行。' + (problem instanceof Error ? problem.message : String(problem)));
+      const error = asError(problem);
+      setError(new LocalizedError((messages) => messages.run.cancelError(errorText(error, messages))));
       setCancelling(false);
     }
   }

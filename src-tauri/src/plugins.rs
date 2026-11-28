@@ -1,3 +1,4 @@
+use crate::locale::{message, Locale};
 use reqwest::{header, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -120,11 +121,16 @@ fn valid_name(name: &str, allow_dots: bool) -> bool {
         })
 }
 
-fn read_component(path: &Path) -> Result<String, String> {
+fn read_component(path: &Path, locale: Locale) -> Result<String, String> {
     let filename = path.file_name().unwrap_or_default().to_string_lossy();
-    let metadata = fs::symlink_metadata(path).map_err(|error| format!("{filename}：{error}"))?;
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|error| message!(locale, "{filename}: {error}", "{filename}：{error}"))?;
     if !metadata.is_file() {
-        return Err(format!("{filename} 必须是插件目录内的普通文件"));
+        return Err(message!(
+            locale,
+            "{filename} must be a regular file inside the plugin folder.",
+            "{filename} 必须是插件目录内的普通文件"
+        ));
     }
     let mut contents = String::new();
     File::open(path)
@@ -132,30 +138,41 @@ fn read_component(path: &Path) -> Result<String, String> {
             file.take((COMPONENT_SIZE_LIMIT + 1) as u64)
                 .read_to_string(&mut contents)
         })
-        .map_err(|error| format!("{filename}：{error}"))?;
+        .map_err(|error| message!(locale, "{filename}: {error}", "{filename}：{error}"))?;
     if contents.len() > COMPONENT_SIZE_LIMIT {
-        return Err(format!("{filename} 超过 128 KiB"));
+        return Err(message!(
+            locale,
+            "{filename} exceeds 128 KiB.",
+            "{filename} 超过 128 KiB"
+        ));
     }
     Ok(contents)
 }
 
-fn read_skill(path: &Path, directory_name: &str) -> Result<Skill, String> {
-    let contents = read_component(&path.join("SKILL.md"))?.replace("\r\n", "\n");
+fn read_skill(path: &Path, directory_name: &str, locale: Locale) -> Result<Skill, String> {
+    let contents = read_component(&path.join("SKILL.md"), locale)?.replace("\r\n", "\n");
     let (front_matter, instructions) = contents
         .strip_prefix("---\n")
         .and_then(|text| {
             text.split_once("\n---\n")
                 .or_else(|| text.strip_suffix("\n---").map(|header| (header, "")))
         })
-        .ok_or("SKILL.md 需要 YAML 前置元数据")?;
-    let metadata: SkillMetadata =
-        yaml_serde::from_str(front_matter).map_err(|_| "无法读取 SKILL.md 的名称或说明")?;
+        .ok_or(locale.text(
+            "SKILL.md requires YAML front matter.",
+            "SKILL.md 需要 YAML 前置元数据",
+        ))?;
+    let metadata: SkillMetadata = yaml_serde::from_str(front_matter).map_err(|_| {
+        locale.text(
+            "Could not read the name or description in SKILL.md.",
+            "无法读取 SKILL.md 的名称或说明",
+        )
+    })?;
     if !valid_name(&metadata.name, false)
         || metadata.name != directory_name
         || metadata.description.trim().is_empty()
         || metadata.description.chars().count() > 1024
     {
-        return Err("技能名称须与目录名一致，说明须有 1–1024 个字符".into());
+        return Err(locale.text("The skill name must match its folder name and its description must contain 1–1024 characters.", "技能名称须与目录名一致，说明须有 1–1024 个字符").into());
     }
     Ok(Skill {
         name: metadata.name,
@@ -164,12 +181,23 @@ fn read_skill(path: &Path, directory_name: &str) -> Result<Skill, String> {
     })
 }
 
-fn read_skills(root: &Path, warnings: &mut Vec<String>) -> Result<Vec<Skill>, String> {
+fn read_skills(
+    root: &Path,
+    warnings: &mut Vec<String>,
+    locale: Locale,
+) -> Result<Vec<Skill>, String> {
     let directory = root.join("skills");
     match fs::symlink_metadata(&directory) {
         Ok(metadata) if metadata.is_dir() => {}
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        _ => return Err("skills 必须是插件目录内的普通目录".into()),
+        _ => {
+            return Err(locale
+                .text(
+                    "skills must be a regular directory inside the plugin folder.",
+                    "skills 必须是插件目录内的普通目录",
+                )
+                .into())
+        }
     }
     let mut skills = Vec::new();
     for entry in fs::read_dir(directory).map_err(|error| error.to_string())? {
@@ -178,9 +206,13 @@ fn read_skills(root: &Path, warnings: &mut Vec<String>) -> Result<Vec<Skill>, St
         if !entry.file_type().is_ok_and(|kind| kind.is_dir()) || name.starts_with('.') {
             continue;
         }
-        match read_skill(&entry.path(), &name) {
+        match read_skill(&entry.path(), &name, locale) {
             Ok(skill) => skills.push(skill),
-            Err(error) => warnings.push(format!("技能 {name}：{error}")),
+            Err(error) => warnings.push(message!(
+                locale,
+                "Skill {name}: {error}",
+                "技能 {name}：{error}"
+            )),
         }
     }
     skills.sort_by(|left, right| left.name.cmp(&right.name));
@@ -189,11 +221,12 @@ fn read_skills(root: &Path, warnings: &mut Vec<String>) -> Result<Vec<Skill>, St
 
 pub fn connection_headers(
     headers: &BTreeMap<String, String>,
+    locale: Locale,
 ) -> Result<std::collections::HashMap<header::HeaderName, header::HeaderValue>, String> {
     let mut parsed = std::collections::HashMap::new();
     for (name, value) in headers {
-        let name =
-            header::HeaderName::from_bytes(name.as_bytes()).map_err(|_| "HTTP 请求头名称无效")?;
+        let name = header::HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| locale.text("Invalid HTTP header name.", "HTTP 请求头名称无效"))?;
         let lower_case = name.as_str();
         if matches!(
             lower_case,
@@ -210,25 +243,44 @@ pub fn connection_headers(
                 | "last-event-id"
         ) || lower_case.starts_with("mcp-")
         {
-            return Err(format!("请求头 {name} 由 RedRed 管理"));
+            return Err(message!(
+                locale,
+                "The {name} header is managed by RedRed.",
+                "请求头 {name} 由 RedRed 管理"
+            ));
         }
-        let value = header::HeaderValue::from_str(value).map_err(|_| "HTTP 请求头的值无效")?;
+        let value = header::HeaderValue::from_str(value)
+            .map_err(|_| locale.text("Invalid HTTP header value.", "HTTP 请求头的值无效"))?;
         if parsed.insert(name, value).is_some() {
-            return Err("HTTP 请求头名称重复".into());
+            return Err(locale
+                .text("Duplicate HTTP header names.", "HTTP 请求头名称重复")
+                .into());
         }
     }
     Ok(parsed)
 }
 
-fn parse_connection(name: String, value: Value) -> Result<Connection, String> {
+fn parse_connection(name: String, value: Value, locale: Locale) -> Result<Connection, String> {
     let transport = value.get("type").and_then(Value::as_str);
     if transport != Some("streamable-http") {
-        return Err("当前支持 Streamable HTTP".into());
+        return Err(locale
+            .text(
+                "Use the Streamable HTTP transport.",
+                "当前支持 Streamable HTTP",
+            )
+            .into());
     }
-    let config: HttpConnectionConfig =
-        serde_json::from_value(value).map_err(|_| "Streamable HTTP 配置无效")?;
-    let url = Url::parse(&config.url).map_err(|_| "MCP 地址无效")?;
-    let host = url.host_str().ok_or("MCP 地址需要主机名")?;
+    let config: HttpConnectionConfig = serde_json::from_value(value).map_err(|_| {
+        locale.text(
+            "Invalid Streamable HTTP configuration.",
+            "Streamable HTTP 配置无效",
+        )
+    })?;
+    let url =
+        Url::parse(&config.url).map_err(|_| locale.text("Invalid MCP URL.", "MCP 地址无效"))?;
+    let host = url
+        .host_str()
+        .ok_or(locale.text("The MCP URL needs a hostname.", "MCP 地址需要主机名"))?;
     let loopback = host == "localhost"
         || host
             .trim_matches(['[', ']'])
@@ -239,10 +291,10 @@ fn parse_connection(name: String, value: Value) -> Result<Connection, String> {
         || url.password().is_some()
         || url.fragment().is_some()
     {
-        return Err("MCP 地址需要 HTTPS，本机地址允许 HTTP。请使用无凭据及片段的地址".into());
+        return Err(locale.text("Use HTTPS for remote MCP URLs. Loopback URLs may use HTTP. Enter a URL without credentials or a fragment.", "MCP 地址需要 HTTPS，本机地址允许 HTTP。请使用无凭据及片段的地址").into());
     }
     debug_assert_eq!(config.transport, "streamable-http");
-    connection_headers(&config.headers)?;
+    connection_headers(&config.headers, locale)?;
     Ok(Connection {
         name,
         url: url.into(),
@@ -250,34 +302,58 @@ fn parse_connection(name: String, value: Value) -> Result<Connection, String> {
     })
 }
 
-fn read_connections(root: &Path, warnings: &mut Vec<String>) -> Result<Vec<Connection>, String> {
+fn read_connections(
+    root: &Path,
+    warnings: &mut Vec<String>,
+    locale: Locale,
+) -> Result<Vec<Connection>, String> {
     let path = root.join("mcp.json");
     if fs::symlink_metadata(&path).is_err_and(|error| error.kind() == ErrorKind::NotFound) {
         return Ok(Vec::new());
     }
-    let config: McpConfig = serde_json::from_str(&read_component(&path)?)
-        .map_err(|error| format!("mcp.json：{error}"))?;
+    let config: McpConfig = serde_json::from_str(&read_component(&path, locale)?)
+        .map_err(|error| message!(locale, "mcp.json: {error}", "mcp.json：{error}"))?;
     if config.schema != MCP_SCHEMA {
-        return Err("mcp.json 需要 Agent Plugins 1.0.0 清单".into());
+        return Err(locale
+            .text(
+                "mcp.json requires an Agent Plugins 1.0.0 manifest.",
+                "mcp.json 需要 Agent Plugins 1.0.0 清单",
+            )
+            .into());
     }
     let mut connections = Vec::new();
     for (name, value) in config.mcp_servers {
-        match parse_connection(name.clone(), value) {
+        match parse_connection(name.clone(), value, locale) {
             Ok(connection) => connections.push(connection),
-            Err(error) => warnings.push(format!("MCP「{name}」：{error}")),
+            Err(error) => warnings.push(message!(
+                locale,
+                "MCP “{name}”: {error}",
+                "MCP「{name}」：{error}"
+            )),
         }
     }
     Ok(connections)
 }
 
-fn read_package(root: &Path) -> Result<Plugin, String> {
-    let manifest: Manifest = serde_json::from_str(&read_component(&root.join("plugin.json"))?)
-        .map_err(|error| format!("plugin.json：{error}"))?;
+fn read_package(root: &Path, locale: Locale) -> Result<Plugin, String> {
+    let manifest: Manifest =
+        serde_json::from_str(&read_component(&root.join("plugin.json"), locale)?)
+            .map_err(|error| message!(locale, "plugin.json: {error}", "plugin.json：{error}"))?;
     if manifest.schema != PLUGIN_SCHEMA {
-        return Err("plugin.json 需要 Agent Plugins 1.0.0 清单".into());
+        return Err(locale
+            .text(
+                "plugin.json requires an Agent Plugins 1.0.0 manifest.",
+                "plugin.json 需要 Agent Plugins 1.0.0 清单",
+            )
+            .into());
     }
     if !valid_name(&manifest.name, true) {
-        return Err("插件名称须为 1–64 个小写字母、数字、点或连字符".into());
+        return Err(locale
+            .text(
+                "The plugin name must contain 1–64 lowercase letters, digits, dots, or hyphens.",
+                "插件名称须为 1–64 个小写字母、数字、点或连字符",
+            )
+            .into());
     }
 
     let mut warnings: Vec<_> = manifest
@@ -289,20 +365,31 @@ fn read_package(root: &Path) -> Result<Plugin, String> {
                 "author" | "homepage" | "repository" | "license" | "keywords" | "extensions"
             )
         })
-        .map(|key| format!("忽略清单字段「{key}」"))
+        .map(|key| {
+            message!(
+                locale,
+                "Ignored manifest field “{key}”.",
+                "忽略清单字段「{key}」"
+            )
+        })
         .collect();
-    let skills = read_skills(root, &mut warnings).unwrap_or_else(|error| {
+    let skills = read_skills(root, &mut warnings, locale).unwrap_or_else(|error| {
         warnings.push(error);
         Vec::new()
     });
-    let connections = read_connections(root, &mut warnings).unwrap_or_else(|error| {
+    let connections = read_connections(root, &mut warnings, locale).unwrap_or_else(|error| {
         warnings.push(error);
         Vec::new()
     });
     if skills.is_empty() && connections.is_empty() {
-        let details = warnings.join("，");
+        let details = warnings.join(locale.text(" ", "，"));
         return Err(if details.is_empty() {
-            "插件需要至少一个技能或 MCP 连接".into()
+            locale
+                .text(
+                    "The plugin requires at least one skill or MCP connection.",
+                    "插件需要至少一个技能或 MCP 连接",
+                )
+                .into()
         } else {
             details
         });
@@ -317,30 +404,35 @@ fn read_package(root: &Path) -> Result<Plugin, String> {
     })
 }
 
-fn installed_path(directory: &Path, name: &str) -> Result<PathBuf, String> {
+fn installed_path(directory: &Path, name: &str, locale: Locale) -> Result<PathBuf, String> {
     if !valid_name(name, true) {
-        return Err("插件 ID 无效".into());
+        return Err(locale.text("Invalid plugin ID.", "插件 ID 无效").into());
     }
     Ok(directory.join(format!("plugin-{name}.json")))
 }
 
-pub fn install(directory: &Path, source: &Path) -> Result<PluginSummary, String> {
-    let plugin = read_package(source)?;
+pub fn install(directory: &Path, source: &Path, locale: Locale) -> Result<PluginSummary, String> {
+    let plugin = read_package(source, locale)?;
     fs::create_dir_all(directory).map_err(|error| error.to_string())?;
-    let path = installed_path(directory, &plugin.name)?;
+    let path = installed_path(directory, &plugin.name, locale)?;
     let mut file = tempfile::NamedTempFile::new_in(directory).map_err(|error| error.to_string())?;
     serde_json::to_writer(file.as_file_mut(), &plugin).map_err(|error| error.to_string())?;
     file.flush().map_err(|error| error.to_string())?;
     file.persist_noclobber(path)
         .map_err(|error| match error.error.kind() {
-            ErrorKind::AlreadyExists => format!("插件「{}」已安装", plugin.name),
+            ErrorKind::AlreadyExists => message!(
+                locale,
+                "Plugin “{}” is already installed.",
+                "插件「{}」已安装",
+                plugin.name
+            ),
             _ => error.error.to_string(),
         })?;
     Ok(plugin.into())
 }
 
-pub fn uninstall(directory: &Path, name: &str) -> Result<(), String> {
-    match fs::remove_file(installed_path(directory, name)?) {
+pub fn uninstall(directory: &Path, name: &str, locale: Locale) -> Result<(), String> {
+    match fs::remove_file(installed_path(directory, name, locale)?) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.to_string()),
@@ -371,16 +463,25 @@ pub fn list(directory: &Path) -> Result<Vec<PluginSummary>, String> {
     Ok(summaries)
 }
 
-pub fn resolve(directory: &Path, names: &[String]) -> Result<Vec<Plugin>, String> {
+pub fn resolve(directory: &Path, names: &[String], locale: Locale) -> Result<Vec<Plugin>, String> {
     let mut selected = HashSet::new();
     names
         .iter()
         .filter(|name| selected.insert(name.as_str()))
         .map(|name| {
-            let plugin = load(&installed_path(directory, name)?)
-                .map_err(|error| format!("无法加载插件「{name}」：{error}"))?;
+            let plugin = load(&installed_path(directory, name, locale)?).map_err(|error| {
+                message!(
+                    locale,
+                    "Could not load plugin “{name}”: {error}",
+                    "无法加载插件「{name}」：{error}"
+                )
+            })?;
             if plugin.name != *name {
-                return Err(format!("插件「{name}」的清单与安装记录不一致"));
+                return Err(message!(
+                    locale,
+                    "The manifest for plugin “{name}” does not match its installation record.",
+                    "插件「{name}」的清单与安装记录不一致"
+                ));
             }
             Ok(plugin)
         })

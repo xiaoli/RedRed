@@ -1,11 +1,13 @@
 import { Handle, Position, type NodeProps } from '@xyflow/react';
 import { ArrowDownToLine, ArrowUpFromLine } from 'lucide-react';
+import { useMessages } from '../../lib/i18n';
 import { CanvasRunBadge } from '../CanvasRunStatus';
 
 export function TextNode({ id, type, data, selected }: NodeProps) {
+  const { canvas } = useMessages();
   const isInput = type === 'input';
   const Icon = isInput ? ArrowDownToLine : ArrowUpFromLine;
-  const nodeType = isInput ? '输入' : '输出';
+  const nodeType = isInput ? canvas.types.input : canvas.types.output;
   const label = String(data.label || nodeType);
   const palette = isInput ? 'bg-sky-50 text-sky-800' : 'bg-emerald-50 text-emerald-800';
   const border = isInput

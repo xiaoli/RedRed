@@ -1,12 +1,12 @@
 ---
 name: review-checklist
-description: 检查代码的行为、边界条件和可维护性，给出可以验证的审查意见。
+description: Review behavior, edge cases, and maintainability. Report findings that can be verified.
 ---
 
-先概括代码的用途，再按以下顺序检查。
+Summarize what the code does, then work through this checklist.
 
-1. 核对正常输入下的结果。
-2. 检查空输入、无效值和其他边界条件。
-3. 找出影响可读性或可维护性的具体问题。
+1. Check the result for typical inputs.
+2. Check empty inputs, invalid values, and other edge cases.
+3. Identify specific readability or maintainability issues.
 
-每条意见写明位置、触发条件、实际影响和一个可验证的修改建议。
+For each finding, include its location, the conditions that trigger it, the practical impact, and a proposed change that can be verified.

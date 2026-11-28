@@ -1,4 +1,7 @@
-use crate::workflow::{RunStatus, RunSummary, WorkflowRun};
+use crate::{
+    locale::Locale,
+    workflow::{RunStatus, RunSummary, WorkflowRun},
+};
 use serde::Serialize;
 use std::{
     fs::{self, File},
@@ -12,7 +15,7 @@ pub struct RunHistory {
     pub unreadable: usize,
 }
 
-pub fn validate_id(id: &str) -> Result<(), String> {
+pub fn validate_id(id: &str, locale: Locale) -> Result<(), String> {
     if id.strip_prefix("run-").is_some_and(|suffix| {
         suffix.len() == 32
             && suffix
@@ -21,17 +24,17 @@ pub fn validate_id(id: &str) -> Result<(), String> {
     }) {
         Ok(())
     } else {
-        Err("运行 ID 无效".into())
+        Err(locale.text("The run ID is invalid.", "运行 ID 无效").into())
     }
 }
 
-fn run_path(directory: &Path, id: &str) -> Result<PathBuf, String> {
-    validate_id(id)?;
+fn run_path(directory: &Path, id: &str, locale: Locale) -> Result<PathBuf, String> {
+    validate_id(id, locale)?;
     Ok(directory.join(format!("{id}.json")))
 }
 
 pub fn save(directory: &Path, run: &WorkflowRun, replace: bool) -> io::Result<()> {
-    let path = run_path(directory, &run.summary.id)
+    let path = run_path(directory, &run.summary.id, Locale::En)
         .map_err(|error| io::Error::new(ErrorKind::InvalidInput, error))?;
     fs::create_dir_all(directory)?;
     let mut file = tempfile::NamedTempFile::new_in(directory)?;
@@ -66,7 +69,7 @@ pub fn list(directory: &Path, active_id: Option<&str>) -> Result<RunHistory, Str
         else {
             continue;
         };
-        if validate_id(id).is_err() {
+        if validate_id(id, Locale::En).is_err() {
             continue;
         }
         let summary = File::open(entry.path())
@@ -91,12 +94,22 @@ pub fn list(directory: &Path, active_id: Option<&str>) -> Result<RunHistory, Str
     Ok(history)
 }
 
-pub fn read(directory: &Path, id: &str, active_id: Option<&str>) -> Result<WorkflowRun, String> {
-    let file = File::open(run_path(directory, id)?).map_err(|error| error.to_string())?;
+pub fn read(
+    directory: &Path,
+    id: &str,
+    active_id: Option<&str>,
+    locale: Locale,
+) -> Result<WorkflowRun, String> {
+    let file = File::open(run_path(directory, id, locale)?).map_err(|error| error.to_string())?;
     let mut run: WorkflowRun =
         serde_json::from_reader(BufReader::new(file)).map_err(|error| error.to_string())?;
     if run.summary.id != id {
-        return Err("运行记录的 ID 与文件名不一致".into());
+        return Err(locale
+            .text(
+                "The run ID does not match its filename.",
+                "运行记录的 ID 与文件名不一致",
+            )
+            .into());
     }
     if active_id != Some(id) {
         run.interrupt();
@@ -104,8 +117,8 @@ pub fn read(directory: &Path, id: &str, active_id: Option<&str>) -> Result<Workf
     Ok(run)
 }
 
-pub fn delete(directory: &Path, id: &str) -> Result<(), String> {
-    match fs::remove_file(run_path(directory, id)?) {
+pub fn delete(directory: &Path, id: &str, locale: Locale) -> Result<(), String> {
+    match fs::remove_file(run_path(directory, id, locale)?) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.to_string()),

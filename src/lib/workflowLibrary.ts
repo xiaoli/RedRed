@@ -1,5 +1,6 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import type { Workflow } from '../types';
+import { LocalizedError, getLocale } from './i18n';
 import { normalizeWorkflow } from './workflowFile';
 
 export type WorkflowSelection = { kind: 'workflow' | 'example'; id: string };
@@ -23,20 +24,20 @@ function readFromBrowser(): WorkflowLibrary {
 export async function readWorkflowLibrary(): Promise<WorkflowLibrary> {
   const library = isTauri() ? await invoke<WorkflowLibrary>('load_workflow_library') : readFromBrowser();
   if (!Number.isSafeInteger(library.revision) || library.revision < 0 || !Array.isArray(library.workflows)) {
-    throw new Error('工作流列表的格式无效');
+    throw new LocalizedError(({ file }) => file.invalidLibrary);
   }
   const workflows = library.workflows.map(normalizeWorkflow);
   if (new Set(workflows.map((workflow) => workflow.id)).size !== workflows.length) {
-    throw new Error('工作流列表中有重复的 ID');
+    throw new LocalizedError(({ file }) => file.duplicateWorkflows);
   }
   return { ...library, workflows };
 }
 
 export async function writeWorkflowLibrary(revision: number, contents: WorkflowLibraryContents): Promise<number> {
   const library = { ...contents, workflows: contents.workflows.map(normalizeWorkflow) };
-  if (isTauri()) return invoke<number>('save_workflow_library', { revision, contents: library });
+  if (isTauri()) return invoke<number>('save_workflow_library', { revision, contents: library, locale: getLocale() });
   if (readFromBrowser().revision !== revision) {
-    throw new Error('另一个窗口已更新工作流列表。请导出未保存的工作流，再重新打开 RedRed。');
+    throw new LocalizedError(({ file }) => file.libraryConflict);
   }
   const nextRevision = revision + 1;
   localStorage.setItem(key, JSON.stringify({ ...library, revision: nextRevision }));

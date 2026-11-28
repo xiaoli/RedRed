@@ -1,22 +1,29 @@
 import { useEffect, useRef, useState } from 'react';
 import { Trash2, X } from 'lucide-react';
 import { deleteWorkflowRun, getWorkflowRun, listWorkflowRuns } from '../lib/api';
+import { asError, errorText, useLocaleStore, useMessages, type Locale } from '../lib/i18n';
 import type { WorkflowRun, WorkflowRunHistory } from '../types';
+import { LanguageSelect } from './LanguageSelect';
 import { RunStatusBadge } from './RunStatusBadge';
 import { WorkflowRunResults } from './WorkflowRunResults';
 
-const dateFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'medium' });
+const dateFormats: Record<Locale, Intl.DateTimeFormat> = {
+  en: new Intl.DateTimeFormat('en', { dateStyle: 'medium', timeStyle: 'medium' }),
+  'zh-CN': new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'medium' }),
+};
 
 function RunDetail({ id, liveRun }: { id: string; liveRun: WorkflowRun | null }) {
+  const messages = useMessages();
+  const dateFormat = useLocaleStore((state) => dateFormats[state.locale]);
   const [saved, setSaved] = useState<WorkflowRun | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<Error | null>(null);
 
   useEffect(() => {
     if (liveRun) return;
     let current = true;
     void getWorkflowRun(id).then(
       (result) => { if (current) setSaved(result); },
-      (problem) => { if (current) setError('无法读取这次运行。' + String(problem)); },
+      (problem) => { if (current) setError(asError(problem)); },
     );
     return () => { current = false; };
   }, [id, liveRun]);
@@ -34,15 +41,18 @@ function RunDetail({ id, liveRun }: { id: string; liveRun: WorkflowRun | null })
     );
   }
   return error
-    ? <p role="alert" className="break-words text-sm text-red-800">{error}</p>
-    : <p role="status" className="text-sm text-slate-600">正在读取运行详情…</p>;
+    ? <p role="alert" className="break-words text-sm text-red-800">{messages.history.detailError(errorText(error, messages))}</p>
+    : <p role="status" className="text-sm text-slate-600">{messages.history.loadingDetail}</p>;
 }
 
 export function WorkflowHistoryDialog({ liveRun, onClose }: { liveRun: WorkflowRun | null; onClose: () => void }) {
+  const messages = useMessages();
+  const { common, history: text } = messages;
+  const dateFormat = useLocaleStore((state) => dateFormats[state.locale]);
   const dialog = useRef<HTMLDialogElement>(null);
   const [history, setHistory] = useState<WorkflowRunHistory | null>(null);
-  const [listError, setListError] = useState<string | null>(null);
-  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [listError, setListError] = useState<Error | null>(null);
+  const [deleteError, setDeleteError] = useState<Error | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -62,7 +72,7 @@ export function WorkflowHistoryDialog({ liveRun, onClose }: { liveRun: WorkflowR
         setListError(null);
         setHistory(result);
       },
-      (problem) => { if (current) setListError('无法读取运行记录。' + String(problem)); },
+      (problem) => { if (current) setListError(asError(problem)); },
     );
     return () => { current = false; };
   }, [deleting, liveRun?.id, liveRun?.status]);
@@ -82,7 +92,7 @@ export function WorkflowHistoryDialog({ liveRun, onClose }: { liveRun: WorkflowR
       setSelectedId(null);
       setConfirmDelete(false);
     } catch (problem) {
-      setDeleteError('无法删除这次运行。' + String(problem));
+      setDeleteError(asError(problem));
     } finally {
       setDeleting(false);
     }
@@ -97,22 +107,27 @@ export function WorkflowHistoryDialog({ liveRun, onClose }: { liveRun: WorkflowR
     >
       <div className="flex h-full flex-col">
         <header className="flex items-center justify-between border-b border-slate-200 px-5 py-4">
-          <h2 id="workflow-history-title" className="font-semibold">运行历史</h2>
-          <button type="button" onClick={onClose} aria-label="关闭运行历史" className="rounded p-1 text-slate-600 hover:bg-slate-100">
-            <X className="h-5 w-5" />
-          </button>
+          <h2 id="workflow-history-title" className="font-semibold">{text.title}</h2>
+          <div className="flex items-center gap-2">
+            <LanguageSelect />
+            <button type="button" onClick={onClose} aria-label={text.close} className="rounded p-1 text-slate-600 hover:bg-slate-100">
+              <X className="h-5 w-5" />
+            </button>
+          </div>
         </header>
-        {(listError || deleteError) && <p role="alert" className="break-words px-5 py-4 text-sm text-red-800">{listError ?? deleteError}</p>}
-        {!history && !listError && <p role="status" className="px-5 py-4 text-sm text-slate-600">正在读取运行历史…</p>}
+        {(listError || deleteError) && <p role="alert" className="break-words px-5 py-4 text-sm text-red-800">
+          {listError ? text.listError(errorText(listError, messages)) : deleteError && text.deleteError(errorText(deleteError, messages))}
+        </p>}
+        {!history && !listError && <p role="status" className="px-5 py-4 text-sm text-slate-600">{text.loading}</p>}
         {!!history?.unreadable && (
           <p role="status" className="border-b border-amber-100 bg-amber-50 px-5 py-2 text-sm text-amber-900">
-            {history.unreadable} 条运行记录无法读取。
+            {text.unreadable(history.unreadable)}
           </p>
         )}
-        {history?.runs.length === 0 && <p className="px-5 py-4 text-sm text-slate-600">还没有运行记录。</p>}
+        {history?.runs.length === 0 && <p className="px-5 py-4 text-sm text-slate-600">{text.empty}</p>}
         {!!history?.runs.length && (
           <div className="flex min-h-0 flex-1">
-            <ul aria-label="运行记录" className="w-64 shrink-0 space-y-1 overflow-y-auto border-r border-slate-200 bg-slate-50 p-3">
+            <ul aria-label={text.runs} className="w-64 shrink-0 space-y-1 overflow-y-auto border-r border-slate-200 bg-slate-50 p-3">
               {history.runs.map((item) => (
                 <li key={item.id}>
                   <button
@@ -140,13 +155,13 @@ export function WorkflowHistoryDialog({ liveRun, onClose }: { liveRun: WorkflowR
                 <footer className="flex items-center justify-end gap-3 border-t border-slate-200 px-5 py-3">
                   {confirmDelete ? (
                     <>
-                      <p className="mr-auto text-sm text-slate-600">删除这次本地记录？</p>
-                      <button type="button" onClick={() => setConfirmDelete(false)} disabled={deleting} className="text-sm text-slate-600 hover:text-slate-900">返回</button>
-                      <button type="button" onClick={() => void remove()} disabled={deleting} className="rounded-md bg-red-600 px-3 py-1.5 text-sm text-white hover:bg-red-700 disabled:opacity-50">确认删除</button>
+                      <p className="mr-auto text-sm text-slate-600">{text.confirmDelete}</p>
+                      <button type="button" onClick={() => setConfirmDelete(false)} disabled={deleting} className="text-sm text-slate-600 hover:text-slate-900">{common.back}</button>
+                      <button type="button" onClick={() => void remove()} disabled={deleting} className="rounded-md bg-red-600 px-3 py-1.5 text-sm text-white hover:bg-red-700 disabled:opacity-50">{common.confirmDelete}</button>
                     </>
                   ) : (
                     <button type="button" onClick={() => setConfirmDelete(true)} className="flex items-center gap-1.5 text-sm text-red-700 hover:text-red-900">
-                      <Trash2 className="h-4 w-4" /> 删除记录
+                      <Trash2 className="h-4 w-4" /> {text.delete}
                     </button>
                   )}
                 </footer>

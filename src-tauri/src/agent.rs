@@ -1,4 +1,7 @@
-use crate::plugins::{self, Plugin};
+use crate::{
+    locale::{message, Locale},
+    plugins::{self, Plugin},
+};
 use reqwest::{redirect::Policy, Client};
 use rmcp::{
     model::{CallToolRequestParams, JsonObject},
@@ -43,11 +46,22 @@ pub struct AgentResult {
     pub tool_calls: Vec<String>,
 }
 
-pub fn output_validator(schema: &Value) -> Result<jsonschema::Validator, String> {
+pub fn output_validator(schema: &Value, locale: Locale) -> Result<jsonschema::Validator, String> {
     if !schema.is_object() {
-        return Err("输出 Schema 须为 JSON 对象".into());
+        return Err(locale
+            .text(
+                "The output schema must be a JSON object.",
+                "输出 Schema 须为 JSON 对象",
+            )
+            .into());
     }
-    jsonschema::validator_for(schema).map_err(|error| format!("输出 Schema 无效：{error}"))
+    jsonschema::validator_for(schema).map_err(|error| {
+        message!(
+            locale,
+            "Invalid output schema: {error}",
+            "输出 Schema 无效：{error}"
+        )
+    })
 }
 
 #[derive(Deserialize)]
@@ -97,7 +111,7 @@ struct Tools {
 }
 
 impl Tools {
-    async fn discover(plugins: &[&Plugin]) -> Result<Self, String> {
+    async fn discover(plugins: &[&Plugin], locale: Locale) -> Result<Self, String> {
         let mut registry = Self::default();
         if !plugins.iter().any(|plugin| !plugin.connections.is_empty()) {
             return Ok(registry);
@@ -112,14 +126,26 @@ impl Tools {
             for connection in &plugin.connections {
                 let source = format!("{}/{}", plugin.name, connection.name);
                 let config = StreamableHttpClientTransportConfig::with_uri(connection.url.clone())
-                    .custom_headers(plugins::connection_headers(&connection.headers)?)
+                    .custom_headers(plugins::connection_headers(&connection.headers, locale)?)
                     .max_json_response_size(1024 * 1024)
                     .reinit_on_expired_session(false);
                 let transport = StreamableHttpClientTransport::with_client(client.clone(), config);
                 let session = timeout(MCP_TIMEOUT, ().serve(transport))
                     .await
-                    .map_err(|_| format!("连接 MCP「{source}」超时"))?
-                    .map_err(|error| format!("连接 MCP「{source}」失败：{error}"))?;
+                    .map_err(|_| {
+                        message!(
+                            locale,
+                            "Connecting to MCP server “{source}” timed out.",
+                            "连接 MCP「{source}」超时"
+                        )
+                    })?
+                    .map_err(|error| {
+                        message!(
+                            locale,
+                            "Could not connect to MCP server “{source}”: {error}",
+                            "连接 MCP「{source}」失败：{error}"
+                        )
+                    })?;
                 if !session
                     .peer_info()
                     .is_some_and(|info| info.capabilities.tools.is_some())
@@ -128,18 +154,39 @@ impl Tools {
                 }
                 let discovered = timeout(MCP_TIMEOUT, session.list_all_tools_with_max_pages(8))
                     .await
-                    .map_err(|_| format!("读取 MCP「{source}」的工具超时"))?
-                    .map_err(|error| format!("读取 MCP「{source}」的工具失败：{error}"))?;
+                    .map_err(|_| {
+                        message!(
+                            locale,
+                            "Listing tools from MCP server “{source}” timed out.",
+                            "读取 MCP「{source}」的工具超时"
+                        )
+                    })?
+                    .map_err(|error| {
+                        message!(
+                            locale,
+                            "Could not list tools from MCP server “{source}”: {error}",
+                            "读取 MCP「{source}」的工具失败：{error}"
+                        )
+                    })?;
                 let mut seen_names = HashSet::new();
                 for discovered_tool in discovered.items {
                     let name = discovered_tool.name.into_owned();
                     if !seen_names.insert(name.clone()) {
-                        return Err(format!("MCP「{source}」重复声明了工具「{name}」"));
+                        return Err(message!(
+                            locale,
+                            "MCP server “{source}” declared tool “{name}” more than once.",
+                            "MCP「{source}」重复声明了工具「{name}」"
+                        ));
                     }
                     let label = format!("{source}/{name}");
                     let parameters = Value::Object((*discovered_tool.input_schema).clone());
-                    let schema = jsonschema::validator_for(&parameters)
-                        .map_err(|error| format!("工具「{label}」的参数定义无效：{error}"))?;
+                    let schema = jsonschema::validator_for(&parameters).map_err(|error| {
+                        message!(
+                            locale,
+                            "The parameter schema for tool “{label}” is invalid: {error}",
+                            "工具「{label}」的参数定义无效：{error}"
+                        )
+                    })?;
                     // The sequence keeps provider-facing names valid and distinct across plugins.
                     let alias = format!("tool_{}", registry.tools.len() + 1);
                     let description = discovered_tool.description.as_deref().unwrap_or("");
@@ -165,29 +212,72 @@ impl Tools {
         Ok(registry)
     }
 
-    fn prepare_call(&self, call: &ToolCall) -> Result<(&Tool, CallToolRequestParams), String> {
+    fn prepare_call(
+        &self,
+        call: &ToolCall,
+        locale: Locale,
+    ) -> Result<(&Tool, CallToolRequestParams), String> {
         if call.kind != "function" {
-            return Err("模型请求了不支持的工具类型".into());
+            return Err(locale
+                .text(
+                    "The model requested an unsupported tool type.",
+                    "模型请求了不支持的工具类型",
+                )
+                .into());
         }
         let tool = self
             .tools
             .iter()
             .find(|tool| tool.alias == call.function.name)
-            .ok_or("模型请求了当前 Agent 无法使用的工具")?;
-        let arguments: JsonObject = serde_json::from_str(&call.function.arguments)
-            .map_err(|_| format!("工具「{}」的参数须为 JSON 对象", tool.label))?;
+            .ok_or(locale.text(
+                "The model requested a tool this Agent cannot use.",
+                "模型请求了当前 Agent 无法使用的工具",
+            ))?;
+        let arguments: JsonObject =
+            serde_json::from_str(&call.function.arguments).map_err(|_| {
+                message!(
+                    locale,
+                    "Arguments for tool “{}” must be a JSON object.",
+                    "工具「{}」的参数须为 JSON 对象",
+                    tool.label
+                )
+            })?;
         if let Err(error) = tool.schema.validate(&Value::Object(arguments.clone())) {
-            return Err(format!("工具「{}」的参数无效：{error}", tool.label));
+            return Err(message!(
+                locale,
+                "Invalid arguments for tool “{}”: {error}",
+                "工具「{}」的参数无效：{error}",
+                tool.label
+            ));
         }
         let params = CallToolRequestParams::new(tool.name.clone()).with_arguments(arguments);
         Ok((tool, params))
     }
 
-    async fn call(&self, tool: &Tool, params: CallToolRequestParams) -> Result<String, String> {
+    async fn call(
+        &self,
+        tool: &Tool,
+        params: CallToolRequestParams,
+        locale: Locale,
+    ) -> Result<String, String> {
         let result = timeout(MCP_TIMEOUT, self.sessions[tool.session].call_tool(params))
             .await
-            .map_err(|_| format!("工具「{}」执行超时", tool.label))?
-            .map_err(|error| format!("工具「{}」执行失败：{error}", tool.label))?;
+            .map_err(|_| {
+                message!(
+                    locale,
+                    "Tool “{}” timed out.",
+                    "工具「{}」执行超时",
+                    tool.label
+                )
+            })?
+            .map_err(|error| {
+                message!(
+                    locale,
+                    "Tool “{}” failed: {error}",
+                    "工具「{}」执行失败：{error}",
+                    tool.label
+                )
+            })?;
         serde_json::to_string(&result).map_err(|error| error.to_string())
     }
 }
@@ -196,16 +286,18 @@ pub async fn execute(
     config: &AgentConfig,
     user_message: &str,
     plugins: &[&Plugin],
+    locale: Locale,
 ) -> Result<AgentResult, String> {
-    execute_inner(config, user_message, plugins)
+    execute_inner(config, user_message, plugins, locale)
         .await
-        .map_err(|error| redact_connection_details(error, config, plugins))
+        .map_err(|error| redact_connection_details(error, config, plugins, locale))
 }
 
 fn redact_connection_details(
     mut error: String,
     config: &AgentConfig,
     plugins: &[&Plugin],
+    locale: Locale,
 ) -> String {
     let mut values = vec![config.api_key.as_str()];
     values.extend(config.base_url.as_deref());
@@ -217,7 +309,7 @@ fn redact_connection_details(
     values.retain(|value| !value.is_empty());
     values.sort_unstable_by_key(|value| std::cmp::Reverse(value.len()));
     for value in values {
-        error = error.replace(value, "[已隐藏]");
+        error = error.replace(value, locale.text("[redacted]", "[已隐藏]"));
     }
     error.chars().take(2000).collect()
 }
@@ -226,11 +318,12 @@ async fn execute_inner(
     config: &AgentConfig,
     user_message: &str,
     plugins: &[&Plugin],
+    locale: Locale,
 ) -> Result<AgentResult, String> {
     let validator = config
         .output_schema
         .as_ref()
-        .map(output_validator)
+        .map(|schema| output_validator(schema, locale))
         .transpose()?;
     let base_url = config
         .base_url
@@ -268,7 +361,7 @@ async fn execute_inner(
         ));
     }
 
-    let registry = Tools::discover(plugins).await?;
+    let registry = Tools::discover(plugins, locale).await?;
     let mut body = json!({ "model": config.model_id });
     if let Some(temperature) = config.temperature {
         body["temperature"] = json!(temperature);
@@ -301,44 +394,79 @@ async fn execute_inner(
         } else {
             outgoing.bearer_auth(&config.api_key)
         };
-        let response = outgoing
-            .send()
-            .await
-            .map_err(|error| format!("模型请求失败：{}", error.without_url()))?;
+        let response = outgoing.send().await.map_err(|error| {
+            message!(
+                locale,
+                "Model request failed: {}",
+                "模型请求失败：{}",
+                error.without_url()
+            )
+        })?;
         let status = response.status();
         if !status.is_success() {
             let details = response.text().await.unwrap_or_default();
-            return Err(format!("模型请求失败（{status}）：{details}"));
+            return Err(message!(
+                locale,
+                "Model request failed ({status}): {details}",
+                "模型请求失败（{status}）：{details}"
+            ));
         }
-        let completion: ChatCompletion = response
-            .json()
-            .await
-            .map_err(|error| format!("无法解析模型响应：{}", error.without_url()))?;
+        let completion: ChatCompletion = response.json().await.map_err(|error| {
+            message!(
+                locale,
+                "Could not parse the model response: {}",
+                "无法解析模型响应：{}",
+                error.without_url()
+            )
+        })?;
         let message = completion
             .choices
             .into_iter()
             .next()
-            .ok_or("模型未返回响应")?
+            .ok_or(locale.text("The model returned no response.", "模型未返回响应"))?
             .message;
         let calls = message.tool_calls.unwrap_or_default();
         if calls.is_empty() {
             if validator.is_some() && message.refusal.is_some() {
-                return Err("模型拒绝生成 JSON 输出".into());
+                return Err(locale
+                    .text(
+                        "The model refused to return JSON output.",
+                        "模型拒绝生成 JSON 输出",
+                    )
+                    .into());
             }
             let output = message
                 .content
                 .or(message.refusal)
-                .ok_or("模型未返回文本")?;
+                .ok_or(locale.text("The model returned no text.", "模型未返回文本"))?;
             let json_output = if let Some(validator) = &validator {
-                let value: Value = serde_json::from_str(&output)
-                    .map_err(|error| format!("模型输出的 JSON 无效：{error}"))?;
+                let value: Value = serde_json::from_str(&output).map_err(|error| {
+                    message!(
+                        locale,
+                        "The model returned invalid JSON: {error}",
+                        "模型输出的 JSON 无效：{error}"
+                    )
+                })?;
                 if let Err(error) = validator.validate(&value) {
                     let path = error.instance_path().to_string();
-                    let path = if path.is_empty() { "根对象" } else { &path };
-                    return Err(format!("模型输出不符合 JSON Schema（{path}）：{error}"));
+                    let path = if path.is_empty() {
+                        locale.text("root object", "根对象")
+                    } else {
+                        &path
+                    };
+                    return Err(message!(
+                        locale,
+                        "Model output did not match the JSON Schema ({path}): {error}",
+                        "模型输出不符合 JSON Schema（{path}）：{error}"
+                    ));
                 }
                 let Value::Object(object) = value else {
-                    return Err("模型输出须为 JSON 对象".into());
+                    return Err(locale
+                        .text(
+                            "The model output must be a JSON object.",
+                            "模型输出须为 JSON 对象",
+                        )
+                        .into());
                 };
                 Some(object)
             } else {
@@ -352,17 +480,27 @@ async fn execute_inner(
             });
         }
         if round == TOOL_ROUNDS || tool_calls.len() + calls.len() > TOOL_LIMIT {
-            return Err("Agent 已达到工具调用上限".into());
+            return Err(locale
+                .text(
+                    "The Agent reached its tool call limit.",
+                    "Agent 已达到工具调用上限",
+                )
+                .into());
         }
         if calls
             .iter()
             .any(|call| call.id.is_empty() || !call_ids.insert(call.id.clone()))
         {
-            return Err("模型返回了空白或重复的工具调用 ID".into());
+            return Err(locale
+                .text(
+                    "The model returned an empty or duplicate tool call ID.",
+                    "模型返回了空白或重复的工具调用 ID",
+                )
+                .into());
         }
         let prepared = calls
             .iter()
-            .map(|call| registry.prepare_call(call))
+            .map(|call| registry.prepare_call(call, locale))
             .collect::<Result<Vec<_>, _>>()?;
         messages.push(json!({
             "role": "assistant",
@@ -370,10 +508,15 @@ async fn execute_inner(
             "tool_calls": &calls,
         }));
         for (call, (tool, params)) in calls.into_iter().zip(prepared) {
-            let result = registry.call(tool, params).await?;
+            let result = registry.call(tool, params, locale).await?;
             messages.push(json!({ "role": "tool", "tool_call_id": call.id, "content": result }));
             tool_calls.push(tool.label.clone());
         }
     }
-    Err("Agent 已达到工具调用上限".into())
+    Err(locale
+        .text(
+            "The Agent reached its tool call limit.",
+            "Agent 已达到工具调用上限",
+        )
+        .into())
 }

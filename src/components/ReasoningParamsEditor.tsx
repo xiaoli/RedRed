@@ -1,13 +1,11 @@
 import { useState, useEffect } from 'react';
 import type { ReasoningParams, ReasoningParamType } from '../types';
-import {
-  REASONING_PARAM_LABELS,
-  REASONING_PARAM_DESCRIPTIONS,
-  OPENAI_REASONING_OPTIONS,
-  CLAUDE_EFFORT_OPTIONS,
-  GEMINI_BUDGET_PRESETS,
-} from '../utils/modelConfig';
+import { useMessages } from '../lib/i18n';
 import { HelpCircle } from 'lucide-react';
+
+const openAIEfforts = ['low', 'medium', 'high'] as const;
+const claudeEfforts = [...openAIEfforts, 'xhigh', 'max'] as const;
+const geminiBudgets = [1024, 2048, 4096, 8192] as const;
 
 interface ReasoningParamsEditorProps {
   type: ReasoningParamType;
@@ -16,6 +14,7 @@ interface ReasoningParamsEditorProps {
 }
 
 export function ReasoningParamsEditor({ type, value, onChange }: ReasoningParamsEditorProps) {
+  const { reasoning } = useMessages();
   const [showTooltip, setShowTooltip] = useState(false);
 
   // 当类型改变时，重置为默认值
@@ -45,9 +44,12 @@ export function ReasoningParamsEditor({ type, value, onChange }: ReasoningParams
       <div className="flex items-start justify-between">
         <div className="flex-1">
           <label className="text-sm font-medium text-gray-700 flex items-center gap-2">
-            {REASONING_PARAM_LABELS[type]}
+            {reasoning.labels[type]}
             <button
               type="button"
+              aria-label={reasoning.help(reasoning.labels[type])}
+              onFocus={() => setShowTooltip(true)}
+              onBlur={() => setShowTooltip(false)}
               onMouseEnter={() => setShowTooltip(true)}
               onMouseLeave={() => setShowTooltip(false)}
               className="text-gray-400 hover:text-gray-600"
@@ -57,7 +59,7 @@ export function ReasoningParamsEditor({ type, value, onChange }: ReasoningParams
           </label>
           {showTooltip && (
             <div className="mt-1 text-xs text-gray-500 bg-gray-50 p-2 rounded border border-gray-200">
-              {REASONING_PARAM_DESCRIPTIONS[type]}
+              {reasoning.descriptions[type]}
             </div>
           )}
         </div>
@@ -94,14 +96,16 @@ export function ReasoningParamsEditor({ type, value, onChange }: ReasoningParams
 
 // Temperature 滑块
 function TemperatureControl({ value, onChange }: { value: number; onChange: (v: number) => void }) {
+  const { reasoning } = useMessages();
   return (
     <div className="space-y-2">
       <div className="flex items-center justify-between text-sm">
-        <span className="text-gray-600">当前值</span>
+        <span className="text-gray-600">{reasoning.current}</span>
         <span className="font-mono font-medium">{value.toFixed(2)}</span>
       </div>
       <input
         type="range"
+        aria-label={reasoning.labels.temperature}
         min="0"
         max="2"
         step="0.1"
@@ -110,9 +114,9 @@ function TemperatureControl({ value, onChange }: { value: number; onChange: (v: 
         className="w-full h-2 bg-gray-200 rounded-lg appearance-none cursor-pointer accent-blue-600"
       />
       <div className="flex justify-between text-xs text-gray-500">
-        <span>确定性 (0.0)</span>
-        <span>平衡 (1.0)</span>
-        <span>创造性 (2.0)</span>
+        <span>{reasoning.deterministic}</span>
+        <span>{reasoning.balanced}</span>
+        <span>{reasoning.creative}</span>
       </div>
     </div>
   );
@@ -126,13 +130,14 @@ function OpenAIReasoningControl({
   value: 'low' | 'medium' | 'high';
   onChange: (v: 'low' | 'medium' | 'high') => void;
 }) {
+  const { reasoning } = useMessages();
   return (
     <div className="space-y-2">
-      {OPENAI_REASONING_OPTIONS.map((option) => (
+      {openAIEfforts.map((effort) => (
         <label
-          key={option.value}
+          key={effort}
           className={`flex items-start p-3 border rounded-lg cursor-pointer transition-colors ${
-            value === option.value
+            value === effort
               ? 'border-blue-500 bg-blue-50'
               : 'border-gray-200 hover:border-gray-300 bg-white'
           }`}
@@ -140,14 +145,14 @@ function OpenAIReasoningControl({
           <input
             type="radio"
             name="openai-reasoning"
-            value={option.value}
-            checked={value === option.value}
-            onChange={() => onChange(option.value)}
+            value={effort}
+            checked={value === effort}
+            onChange={() => onChange(effort)}
             className="mt-1 mr-3"
           />
           <div className="flex-1">
-            <div className="font-medium text-sm">{option.label}</div>
-            <div className="text-xs text-gray-500 mt-0.5">{option.description}</div>
+            <div className="font-medium text-sm">{reasoning.effort[effort]}</div>
+            <div className="text-xs text-gray-500 mt-0.5">{reasoning.openaiEffort[effort]}</div>
           </div>
         </label>
       ))}
@@ -163,13 +168,14 @@ function ClaudeEffortControl({
   value: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
   onChange: (v: 'low' | 'medium' | 'high' | 'xhigh' | 'max') => void;
 }) {
+  const { reasoning } = useMessages();
   return (
     <div className="space-y-2">
-      {CLAUDE_EFFORT_OPTIONS.map((option) => (
+      {claudeEfforts.map((effort) => (
         <label
-          key={option.value}
+          key={effort}
           className={`flex items-start p-3 border rounded-lg cursor-pointer transition-colors ${
-            value === option.value
+            value === effort
               ? 'border-purple-500 bg-purple-50'
               : 'border-gray-200 hover:border-gray-300 bg-white'
           }`}
@@ -177,14 +183,14 @@ function ClaudeEffortControl({
           <input
             type="radio"
             name="claude-effort"
-            value={option.value}
-            checked={value === option.value}
-            onChange={() => onChange(option.value as any)}
+            value={effort}
+            checked={value === effort}
+            onChange={() => onChange(effort)}
             className="mt-1 mr-3"
           />
           <div className="flex-1">
-            <div className="font-medium text-sm">{option.label}</div>
-            <div className="text-xs text-gray-500 mt-0.5">{option.description}</div>
+            <div className="font-medium text-sm">{reasoning.effort[effort]}</div>
+            <div className="text-xs text-gray-500 mt-0.5">{reasoning.claudeEffort[effort]}</div>
           </div>
         </label>
       ))}
@@ -200,6 +206,7 @@ function GeminiThinkingControl({
   value: number;
   onChange: (v: number) => void;
 }) {
+  const { reasoning } = useMessages();
   const [customValue, setCustomValue] = useState(value.toString());
 
   const handlePresetClick = (preset: number) => {
@@ -219,27 +226,28 @@ function GeminiThinkingControl({
     <div className="space-y-3">
       {/* 预设选项 */}
       <div className="grid grid-cols-2 gap-2">
-        {GEMINI_BUDGET_PRESETS.map((preset) => (
+        {geminiBudgets.map((budget) => (
           <button
-            key={preset.value}
+            key={budget}
             type="button"
-            onClick={() => handlePresetClick(preset.value)}
+            onClick={() => handlePresetClick(budget)}
             className={`p-2 border rounded-lg text-left transition-colors ${
-              value === preset.value
+              value === budget
                 ? 'border-green-500 bg-green-50'
                 : 'border-gray-200 hover:border-gray-300 bg-white'
             }`}
           >
-            <div className="font-medium text-sm">{preset.label}</div>
-            <div className="text-xs text-gray-500 mt-0.5">{preset.description}</div>
+            <div className="font-medium text-sm">{reasoning.geminiPresets[budget].label}</div>
+            <div className="text-xs text-gray-500 mt-0.5">{reasoning.geminiPresets[budget].description}</div>
           </button>
         ))}
       </div>
 
       {/* 自定义输入 */}
       <div className="space-y-1">
-        <label className="text-xs text-gray-600">自定义 Token 数量 (1024-8192)</label>
+        <label htmlFor="gemini-budget" className="text-xs text-gray-600">{reasoning.customBudget}</label>
         <input
+          id="gemini-budget"
           type="number"
           min="1024"
           max="8192"

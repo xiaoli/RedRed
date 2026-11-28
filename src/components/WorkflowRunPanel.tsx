@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { Play, Square, X } from 'lucide-react';
+import { errorText, useListFormatter, useMessages } from '../lib/i18n';
 import type { useWorkflowRun } from '../hooks/useWorkflowRun';
 import { useSystemStore } from '../stores/useSystemStore';
 import type { Workflow } from '../types';
@@ -20,6 +21,9 @@ interface WorkflowRunPanelProps {
 }
 
 export function WorkflowRunPanel({ workflow, execution, onClose, visible, fileBusy, example }: WorkflowRunPanelProps) {
+  const messages = useMessages();
+  const { run: text, common } = messages;
+  const list = useListFormatter();
   const { run, error, historyError, canCancel, cancelling, start, cancel } = execution;
   const providers = useSystemStore((state) => state.config.providers);
   const hasUpstream = new Set(workflow.edges.map((edge) => edge.target));
@@ -56,29 +60,29 @@ export function WorkflowRunPanel({ workflow, execution, onClose, visible, fileBu
     <aside aria-labelledby="run-title" hidden={!visible} className={visible ? 'flex w-96 shrink-0 flex-col border-l border-slate-200 bg-white xl:w-[27rem]' : 'hidden'}>
       <header className="flex items-start justify-between gap-3 border-b border-slate-200 px-5 py-4">
         <div className="min-w-0">
-          <h2 id="run-title" className="font-semibold text-slate-900">运行工作流</h2>
+          <h2 id="run-title" className="font-semibold text-slate-900">{text.title}</h2>
           <p className="break-words text-sm text-slate-600">{workflow.metadata.name}</p>
         </div>
-        <button type="button" onClick={onClose} aria-label="关闭运行面板" className="shrink-0 rounded p-1 text-slate-600 hover:bg-slate-100">
+        <button type="button" onClick={onClose} aria-label={text.closePanel} className="shrink-0 rounded p-1 text-slate-600 hover:bg-slate-100">
           <X className="h-5 w-5" />
         </button>
       </header>
       <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4">
         {example && !running && defaultModelIds.length > 0 && (
           <div className="space-y-1.5">
-            <label htmlFor="example-model" className="block text-sm font-medium text-slate-700">试跑模型</label>
+            <label htmlFor="example-model" className="block text-sm font-medium text-slate-700">{text.exampleModel}</label>
             <select id="example-model" value={modelOverride ?? ''} onChange={(event) => setModelId(event.target.value)} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm">
-              <option value="">{defaultModelReady ? '示例默认 · ' + defaultModelIds.join('、') : '选择已配置的模型'}</option>
+              <option value="">{defaultModelReady ? text.defaultModel(list.format(defaultModelIds)) : text.selectConfiguredModel}</option>
               {models.filter(({ id }) => defaultModelIds.length !== 1 || id !== defaultModelIds[0]).map((model) => (
                 <option key={model.id} value={model.id}>{model.label}</option>
               ))}
             </select>
-            {!modelReady && <button type="button" onClick={example.onSettings} className="text-sm text-blue-700 hover:underline">打开模型设置</button>}
+            {!modelReady && <button type="button" onClick={example.onSettings} className="text-sm text-blue-700 hover:underline">{text.openModelSettings}</button>}
           </div>
         )}
         {example?.missingPlugin && (
           <button type="button" onClick={example.onInstallPlugin} disabled={example.installingPlugin} className="rounded-lg border border-slate-300 px-3 py-2 text-sm font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50">
-            {example.installingPlugin ? '正在安装…' : '安装代码审查插件后运行'}
+            {example.installingPlugin ? common.installing : text.installToRun}
           </button>
         )}
         {!running && fields.map((field, index) => (
@@ -95,9 +99,9 @@ export function WorkflowRunPanel({ workflow, execution, onClose, visible, fileBu
             />
           </div>
         ))}
-        {error && <p role="alert" className="break-words rounded-lg bg-red-50 p-3 text-sm text-red-800">{error}</p>}
+        {error && <p role="alert" className="break-words rounded-lg bg-red-50 p-3 text-sm text-red-800">{errorText(error, messages)}</p>}
         {run && <WorkflowRunResults key={run.id} run={run} />}
-        {historyError && <p role="alert" className="break-words rounded-lg bg-amber-50 p-3 text-sm text-amber-900">无法保存运行记录。{historyError}</p>}
+        {historyError && <p role="alert" className="break-words rounded-lg bg-amber-50 p-3 text-sm text-amber-900">{text.saveHistoryError(historyError)}</p>}
       </div>
       <footer className="border-t border-slate-200 px-5 py-3">
         {running ? (
@@ -107,7 +111,7 @@ export function WorkflowRunPanel({ workflow, execution, onClose, visible, fileBu
             disabled={!canCancel || cancelling}
             className="inline-flex items-center gap-2 rounded-lg border border-slate-300 px-3 py-2 text-sm font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50"
           >
-            <Square className="h-4 w-4" /> {cancelling ? '正在取消…' : '取消运行'}
+            <Square className="h-4 w-4" /> {cancelling ? text.cancelling : text.cancel}
           </button>
         ) : (
           <button
@@ -116,7 +120,7 @@ export function WorkflowRunPanel({ workflow, execution, onClose, visible, fileBu
             disabled={workflow.nodes.length === 0 || fileBusy || !modelReady || example?.missingPlugin || example?.installingPlugin}
             className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-3 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"
           >
-            <Play className="h-4 w-4" /> {run ? '再次运行' : '开始运行'}
+            <Play className="h-4 w-4" /> {run ? text.again : text.start}
           </button>
         )}
       </footer>

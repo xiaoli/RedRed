@@ -1,14 +1,15 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { useSystemStore } from '../stores/useSystemStore';
 import type { AgentNodeData, AgentResult, PluginSummary, Workflow, WorkflowExecution, WorkflowProgress, WorkflowRun, WorkflowRunHistory } from '../types';
+import { LocalizedError, getLocale, getMessages } from './i18n';
 import { parseWorkflow, serializeWorkflow } from './workflowFile';
 
 function agentConfig(data: AgentNodeData) {
   const modelInfo = useSystemStore.getState().getModelById(data.modelId);
   if (!modelInfo) {
-    throw new Error(data.modelId
-      ? '「' + data.label + '」找不到模型 ' + data.modelId
-      : '请为「' + data.label + '」选择模型');
+    throw new LocalizedError(({ node }) => data.modelId
+      ? node.unknownModel(data.label, data.modelId)
+      : node.missingModel(data.label));
   }
   const { provider, model } = modelInfo;
   const reasoning = data.reasoningParams;
@@ -28,11 +29,11 @@ function agentConfig(data: AgentNodeData) {
 }
 
 export function validateAgentOutputSchema(schema: Record<string, unknown>) {
-  return invoke<void>('validate_agent_output_schema', { schema });
+  return invoke<void>('validate_agent_output_schema', { schema, locale: getLocale() });
 }
 
 export function executeAgent(data: AgentNodeData, userMessage: string) {
-  return invoke<AgentResult>('execute_agent_node', { config: agentConfig(data), userMessage });
+  return invoke<AgentResult>('execute_agent_node', { config: agentConfig(data), userMessage, locale: getLocale() });
 }
 
 export function executeWorkflow(
@@ -47,6 +48,7 @@ export function executeWorkflow(
   return invoke<WorkflowExecution>('execute_workflow', {
     run: { id: runId, workflowId: workflow.id, workflowName: workflow.metadata.name },
     request: { nodes, edges: workflow.edges, inputs },
+    locale: getLocale(),
     progress: new Channel(onProgress),
   });
 }
@@ -60,11 +62,11 @@ export function listWorkflowRuns() {
 }
 
 export function getWorkflowRun(runId: string) {
-  return invoke<WorkflowRun>('get_workflow_run', { runId });
+  return invoke<WorkflowRun>('get_workflow_run', { runId, locale: getLocale() });
 }
 
 export function deleteWorkflowRun(runId: string) {
-  return invoke<void>('delete_workflow_run', { runId });
+  return invoke<void>('delete_workflow_run', { runId, locale: getLocale() });
 }
 
 export function listPlugins() {
@@ -72,22 +74,29 @@ export function listPlugins() {
 }
 
 export function installPlugin() {
-  return invoke<PluginSummary | null>('install_plugin');
+  const locale = getLocale();
+  return invoke<PluginSummary | null>('install_plugin', { locale, title: getMessages(locale).plugins.selectFolder });
 }
 
 export function installCodeReviewExamplePlugin() {
-  return invoke<PluginSummary>('install_code_review_example_plugin');
+  return invoke<PluginSummary>('install_code_review_example_plugin', { locale: getLocale() });
 }
 
 export function uninstallPlugin(pluginId: string) {
-  return invoke<void>('uninstall_plugin', { pluginId });
+  return invoke<void>('uninstall_plugin', { pluginId, locale: getLocale() });
 }
 
 export async function importWorkflow() {
-  const text = await invoke<string | null>('import_workflow');
+  const title = getMessages(getLocale()).workspace.importTitle;
+  const text = await invoke<string | null>('import_workflow', { title });
   return text === null ? null : parseWorkflow(text);
 }
 
 export function exportWorkflow(workflow: Workflow) {
-  return invoke<boolean>('export_workflow', { workflowJson: serializeWorkflow(workflow) });
+  const locale = getLocale();
+  return invoke<boolean>('export_workflow', {
+    workflowJson: serializeWorkflow(workflow),
+    locale,
+    title: getMessages(locale).workspace.exportTitle,
+  });
 }

@@ -20,6 +20,7 @@ import { ConditionNode } from './nodes/ConditionNode';
 import { TextNode } from './nodes/TextNode';
 import { CanvasRunStatus } from './CanvasRunStatus';
 import { RunStatusBadge } from './RunStatusBadge';
+import { useMessages } from '../lib/i18n';
 import { useWorkflowStore, type CanvasGraph, type CanvasHistoryDirection } from '../stores/useWorkflowStore';
 import type { Workflow, WorkflowEdge, WorkflowNode, WorkflowRun } from '../types';
 
@@ -29,7 +30,7 @@ const deleteKeys = ['Backspace', 'Delete'];
 const historyButton = 'inline-flex items-center gap-1.5 rounded px-2 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 disabled:hover:bg-transparent';
 
 type EditorNode = WorkflowNode & Pick<Node, 'dragging' | 'measured' | 'selected'>;
-type EditorEdge = WorkflowEdge & Pick<Edge, 'selected' | 'style'>;
+type EditorEdge = WorkflowEdge & Pick<Edge, 'selected' | 'style' | 'ariaLabel'>;
 
 interface CanvasView {
   graph: CanvasGraph;
@@ -57,6 +58,7 @@ interface FlowEditorProps {
 }
 
 export function FlowEditor({ workflow, readOnly, historyBlocked, onNodeSelect, run, runPanelVisible }: FlowEditorProps) {
+  const { canvas } = useMessages();
   const editCanvas = useWorkflowStore((state) => state.editCanvas);
   const restoreCanvas = useWorkflowStore((state) => state.restoreCanvas);
   const history = useWorkflowStore((state) => state.canvasHistories.get(workflow.id));
@@ -110,20 +112,28 @@ export function FlowEditor({ workflow, readOnly, historyBlocked, onNodeSelect, r
   }, [historyEnabled, restore]);
 
   const nodeRuns = useMemo(() => new Map(run?.nodes.map((node) => [node.id, node])), [run]);
-  const edges = useMemo(() => view.edges.map((edge) => {
-    const branch = nodeRuns.get(edge.source)?.selectedBranch;
-    if (!branch) return edge;
-    return {
-      ...edge,
-      style: branch === edge.sourceHandle ? { stroke: '#2563eb', strokeWidth: 2 } : { opacity: 0.35 },
-    };
-  }), [view.edges, nodeRuns]);
+  const edges = useMemo(() => {
+    const labels = new Map(workflow.nodes.map((node) => [node.id, node.data.label || canvas.types[node.type]]));
+    return view.edges.map((edge) => {
+      const branch = nodeRuns.get(edge.source)?.selectedBranch;
+      const ariaLabel = canvas.connection(labels.get(edge.source) ?? edge.source, labels.get(edge.target) ?? edge.target);
+      return {
+        ...edge,
+        ariaLabel,
+        style: branch
+          ? (branch === edge.sourceHandle ? { stroke: '#2563eb', strokeWidth: 2 } : { opacity: 0.35 })
+          : edge.style,
+      };
+    });
+  }, [canvas, view.edges, workflow.nodes, nodeRuns]);
 
   return (
     <div className="min-h-0 min-w-0 flex-1">
       <CanvasRunStatus.Provider value={nodeRuns}>
         <ReactFlow<EditorNode, EditorEdge>
           className="workflow-canvas"
+          aria-label={canvas.label}
+          ariaLabelConfig={canvas.accessibility}
           nodes={view.nodes}
           edges={edges}
           onNodesChange={(changes) => {
@@ -189,33 +199,33 @@ export function FlowEditor({ workflow, readOnly, historyBlocked, onNodeSelect, r
           <Controls showInteractive={!readOnly} />
           <MiniMap />
           {isPersonalWorkflow && (
-            <Panel position="top-right" role="group" aria-label="画布编辑历史" className="flex gap-0.5 rounded-lg border border-slate-200 bg-white p-1 shadow-sm">
+            <Panel position="top-right" role="group" aria-label={canvas.history} className="flex gap-0.5 rounded-lg border border-slate-200 bg-white p-1 shadow-sm">
               <button
                 type="button"
-                title="撤销（⌘Z / Ctrl+Z）"
+                title={canvas.undoShortcut}
                 aria-keyshortcuts="Meta+Z Control+Z"
                 className={historyButton}
                 disabled={!historyEnabled || !history?.past.length}
                 onClick={() => restore('undo')}
               >
-                <Undo2 aria-hidden="true" className="h-4 w-4" /> 撤销
+                <Undo2 aria-hidden="true" className="h-4 w-4" /> {canvas.undo}
               </button>
               <button
                 type="button"
-                title="重做（⌘⇧Z / Ctrl+Shift+Z / Ctrl+Y）"
+                title={canvas.redoShortcut}
                 aria-keyshortcuts="Meta+Shift+Z Control+Shift+Z Control+Y"
                 className={historyButton}
                 disabled={!historyEnabled || !history?.future.length}
                 onClick={() => restore('redo')}
               >
-                <Redo2 aria-hidden="true" className="h-4 w-4" /> 重做
+                <Redo2 aria-hidden="true" className="h-4 w-4" /> {canvas.redo}
               </button>
             </Panel>
           )}
           {runPanelVisible && <FitRunCanvas />}
           {run && (
             <Panel position="top-left" className="flex items-center gap-2 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-600 shadow-sm">
-              {run.status === 'running' ? '当前运行' : '上次运行'} <RunStatusBadge status={run.status} />
+              {run.status === 'running' ? canvas.currentRun : canvas.lastRun} <RunStatusBadge status={run.status} />
             </Panel>
           )}
         </ReactFlow>

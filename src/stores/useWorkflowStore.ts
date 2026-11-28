@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import type { Workflow, WorkflowNode } from '../types';
-import { defaultExample, workflowExamples } from '../lib/workflowExamples';
+import { asError, getLocale, getMessages, type Locale } from '../lib/i18n';
+import { defaultExampleId, getWorkflowExamples } from '../lib/workflowExamples';
 import { createId, normalizeWorkflow } from '../lib/workflowFile';
 import { readWorkflowLibrary, writeWorkflowLibrary } from '../lib/workflowLibrary';
 import type { WorkflowLibraryContents, WorkflowSelection } from '../lib/workflowLibrary';
@@ -16,9 +17,9 @@ interface CanvasHistory {
 
 interface WorkflowStore extends WorkflowLibraryContents {
   loading: boolean;
-  loadError: string | null;
+  loadError: Error | null;
   saving: boolean;
-  saveError: string | null;
+  saveError: Error | null;
   canvasHistories: ReadonlyMap<string, CanvasHistory>;
   initialize: () => Promise<void>;
   retrySave: () => Promise<void>;
@@ -33,12 +34,12 @@ interface WorkflowStore extends WorkflowLibraryContents {
   updateNodeData: (workflowId: string, nodeId: string, updates: Partial<WorkflowNode['data']>, group?: symbol) => void;
 }
 
-const exampleSelection: WorkflowSelection = { kind: 'example', id: defaultExample.id };
+const exampleSelection: WorkflowSelection = { kind: 'example', id: defaultExampleId };
 const historyLimit = 50;
 
-export function getSelectedWorkflow({ workflows, selection }: WorkflowLibraryContents) {
+export function getSelectedWorkflow({ workflows, selection }: WorkflowLibraryContents, locale: Locale = getLocale()) {
   if (!selection) return undefined;
-  const choices = selection.kind === 'example' ? workflowExamples : workflows;
+  const choices = selection.kind === 'example' ? getWorkflowExamples(locale) : workflows;
   return choices.find((workflow) => workflow.id === selection.id);
 }
 
@@ -47,12 +48,13 @@ function fallbackSelection(workflows: Workflow[]): WorkflowSelection {
   return first ? { kind: 'workflow', id: first.id } : exampleSelection;
 }
 
-function uniqueName(name: string, workflows: Workflow[]) {
+function uniqueName(name: string, workflows: Workflow[], locale: Locale) {
+  const { numberedName } = getMessages(locale).workflows;
   const names = new Set(workflows.map((workflow) => workflow.metadata.name));
   let candidate = name;
   let number = 2;
   while (names.has(candidate)) {
-    candidate = name + '（' + number++ + '）';
+    candidate = numberedName(name, number++);
   }
   return candidate;
 }
@@ -87,7 +89,7 @@ export const useWorkflowStore = create<WorkflowStore>()((set, get) => {
       try {
         revision = await writeWorkflowLibrary(revision, snapshot);
       } catch (error) {
-        set({ saving: false, saveError: error instanceof Error ? error.message : String(error) });
+        set({ saving: false, saveError: asError(error) });
         return;
       }
       if (pending === snapshot) pending = null;
@@ -143,7 +145,7 @@ export const useWorkflowStore = create<WorkflowStore>()((set, get) => {
         const selection = getSelectedWorkflow(saved) ? saved.selection : fallbackSelection(saved.workflows);
         set({ workflows: saved.workflows, selection, loading: false });
       } catch (error) {
-        set({ loading: false, loadError: error instanceof Error ? error.message : String(error) });
+        set({ loading: false, loadError: asError(error) });
       } finally {
         reading = false;
       }
@@ -175,25 +177,27 @@ export const useWorkflowStore = create<WorkflowStore>()((set, get) => {
 
     importWorkflow: (workflow) => {
       const { workflows } = get();
-      const idTaken = [...workflows, ...workflowExamples].some(({ id }) => id === workflow.id);
+      const locale = getLocale();
+      const idTaken = [...workflows, ...getWorkflowExamples(locale)].some(({ id }) => id === workflow.id);
       addWorkflow(updateTimestamp({
         ...workflow,
         id: idTaken ? createId('workflow') : workflow.id,
-        metadata: { ...workflow.metadata, name: uniqueName(workflow.metadata.name, workflows) },
+        metadata: { ...workflow.metadata, name: uniqueName(workflow.metadata.name, workflows, locale) },
       }));
     },
 
     copyWorkflow: (selection) => {
       const { workflows } = get();
-      const workflow = getSelectedWorkflow({ workflows, selection });
+      const locale = getLocale();
+      const workflow = getSelectedWorkflow({ workflows, selection }, locale);
       if (!workflow) return;
       const copy = structuredClone(normalizeWorkflow(workflow));
-      const name = copy.metadata.name + (selection.kind === 'example' ? '' : '（副本）');
+      const name = selection.kind === 'example' ? copy.metadata.name : getMessages(locale).workflows.copyName(copy.metadata.name);
       const now = new Date().toISOString();
       addWorkflow({
         ...copy,
         id: createId('workflow'),
-        metadata: { ...copy.metadata, name: uniqueName(name, workflows), createdAt: now, updatedAt: now },
+        metadata: { ...copy.metadata, name: uniqueName(name, workflows, locale), createdAt: now, updatedAt: now },
       });
     },
 

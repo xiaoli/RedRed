@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { X } from 'lucide-react';
 import { validateAgentOutputSchema } from '../lib/api';
+import { LocalizedError, asError, errorText, useMessages } from '../lib/i18n';
 import { useSystemStore } from '../stores/useSystemStore';
 import { ReasoningParamsEditor } from './ReasoningParamsEditor';
 import { getModelReasoningType, getDefaultReasoningParams } from '../utils/modelConfig';
@@ -9,7 +10,7 @@ import type { AgentNodeData, PluginSummary, ReasoningParams } from '../types';
 interface NodePropertiesPanelProps {
   nodeData: AgentNodeData;
   plugins: PluginSummary[] | null;
-  pluginError: string | null;
+  pluginError: Error | null;
   readOnly?: boolean;
   onClose: () => void;
   onSave: (data: AgentNodeData) => void;
@@ -27,13 +28,15 @@ export function NodePropertiesPanel({
   onClose,
   onSave,
 }: NodePropertiesPanelProps) {
+  const messages = useMessages();
+  const { canvas, common, node: text, plugins: pluginText } = messages;
   const { config } = useSystemStore();
   const [savedData, setSavedData] = useState(nodeData);
   const [formData, setFormData] = useState(nodeData);
   const [outputFormat, setOutputFormat] = useState(nodeData.outputSchema ? 'json' : 'text');
   const [schemaText, setSchemaText] = useState(() => outputSchemaText(nodeData));
   const [saving, setSaving] = useState(false);
-  const [saveError, setSaveError] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<Error | null>(null);
 
   if (savedData !== nodeData) {
     setSavedData(nodeData);
@@ -98,11 +101,11 @@ export function NodePropertiesPanel({
     try {
       schema = JSON.parse(schemaText);
     } catch {
-      setSaveError('请输入有效的 JSON Schema。');
+      setSaveError(new LocalizedError(({ node }) => node.invalidSchema));
       return;
     }
     if (!schema || typeof schema !== 'object' || Array.isArray(schema)) {
-      setSaveError('输出 Schema 须为 JSON 对象。');
+      setSaveError(new LocalizedError(({ node }) => node.schemaMustBeObject));
       return;
     }
     const outputSchema = schema as Record<string, unknown>;
@@ -111,7 +114,8 @@ export function NodePropertiesPanel({
       await validateAgentOutputSchema(outputSchema);
       onSave({ ...data, outputSchema });
     } catch (problem) {
-      setSaveError(problem instanceof Error ? problem.message : String(problem));
+      const error = asError(problem);
+      setSaveError(new LocalizedError((messages) => messages.node.schemaError(errorText(error, messages))));
     } finally {
       setSaving(false);
     }
@@ -121,8 +125,8 @@ export function NodePropertiesPanel({
     <aside className="w-80 shrink-0 border-l border-gray-200 bg-white overflow-y-auto lg:w-96">
       {/* Header */}
       <div className="sticky top-0 bg-white border-b border-gray-200 px-4 py-3 flex items-center justify-between">
-        <h3 className="font-semibold text-gray-800">节点属性</h3>
-        <button onClick={onClose} aria-label="关闭节点属性" className="text-gray-500 hover:text-gray-700">
+        <h3 className="font-semibold text-gray-800">{canvas.properties.agent}</h3>
+        <button onClick={onClose} aria-label={text.closeProperties} className="text-gray-500 hover:text-gray-700">
           <X className="w-5 h-5" />
         </button>
       </div>
@@ -132,7 +136,7 @@ export function NodePropertiesPanel({
         {/* Label */}
         <div>
           <label htmlFor="agent-label" className="block text-sm font-medium text-gray-700 mb-1">
-            节点名称
+            {text.name}
           </label>
           <input
             id="agent-label"
@@ -144,15 +148,15 @@ export function NodePropertiesPanel({
         </div>
 
         <div className="space-y-2">
-          <label htmlFor="agent-output-format" className="block text-sm font-medium text-gray-700">输出格式</label>
+          <label htmlFor="agent-output-format" className="block text-sm font-medium text-gray-700">{text.outputFormat}</label>
           <select
             id="agent-output-format"
             value={outputFormat}
             onChange={(event) => { setOutputFormat(event.target.value); setSaveError(null); }}
             className="w-full rounded-lg border border-gray-300 px-3 py-2 focus:outline-none focus:ring-2 focus:ring-blue-500"
           >
-            <option value="text">文本</option>
-            <option value="json">JSON 对象</option>
+            <option value="text">{text.textOutput}</option>
+            <option value="json">{text.jsonObject}</option>
           </select>
           {outputFormat === 'json' && (
             <>
@@ -174,14 +178,14 @@ export function NodePropertiesPanel({
         {/* Role */}
         <div>
           <label htmlFor="agent-role" className="block text-sm font-medium text-gray-700 mb-1">
-            角色描述
+            {text.role}
           </label>
           <input
             id="agent-role"
             type="text"
             value={formData.role || ''}
             onChange={(e) => setFormData({ ...formData, role: e.target.value })}
-            placeholder="如: 高级代码审查专家"
+            placeholder={text.rolePlaceholder}
             className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
           />
         </div>
@@ -189,7 +193,7 @@ export function NodePropertiesPanel({
         {/* Model Selection */}
         <div>
           <label htmlFor="agent-model" className="block text-sm font-medium text-gray-700 mb-1">
-            使用模型
+            {text.model}
           </label>
           {availableModels.length > 0 ? (
             <select
@@ -198,9 +202,9 @@ export function NodePropertiesPanel({
               onChange={(e) => handleModelChange(e.target.value)}
               className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
             >
-              <option value="">选择模型</option>
+              <option value="">{text.selectModel}</option>
               {formData.modelId && !selectedModel && (
-                <option value={formData.modelId}>{formData.modelId}（未配置）</option>
+                <option value={formData.modelId}>{text.modelNotConfigured(formData.modelId)}</option>
               )}
               {availableModels.map((model) => (
                 <option key={model.id} value={model.id}>
@@ -210,7 +214,7 @@ export function NodePropertiesPanel({
             </select>
           ) : (
             <div className="p-3 bg-yellow-50 border border-yellow-200 rounded-lg text-sm text-yellow-800">
-              还没有配置Provider，请先在设置中添加
+              {text.noProviders}
             </div>
           )}
         </div>
@@ -218,13 +222,13 @@ export function NodePropertiesPanel({
         {/* System Prompt */}
         <div>
           <label htmlFor="agent-prompt" className="block text-sm font-medium text-gray-700 mb-1">
-            系统提示词
+            {text.systemPrompt}
           </label>
           <textarea
             id="agent-prompt"
             value={formData.systemPrompt || ''}
             onChange={(e) => setFormData({ ...formData, systemPrompt: e.target.value })}
-            placeholder="定义Agent的职责、风格和行为规则..."
+            placeholder={text.promptPlaceholder}
             rows={8}
             className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 font-mono text-sm"
           />
@@ -239,16 +243,16 @@ export function NodePropertiesPanel({
               onChange={handleReasoningParamsChange}
             />
             {currentReasoningType === 'gemini-thinking' && (
-              <p className="mt-2 text-xs text-gray-600">通过当前接口运行时，使用提供商的默认思考预算。</p>
+              <p className="mt-2 text-xs text-gray-600">{text.defaultThinkingBudget}</p>
             )}
           </div>
         )}
 
         <fieldset className="space-y-2 border-t border-gray-200 pt-3">
-          <legend className="pr-2 text-sm font-medium text-gray-700">启用插件</legend>
-          {pluginError && <p role="alert" className="text-sm text-red-700">无法读取插件。请在系统设置中重试。</p>}
-          {!plugins && !pluginError && <p className="text-sm text-gray-500">正在读取插件…</p>}
-          {plugins?.length === 0 && <p className="text-sm text-gray-500">在系统设置的「插件」中安装。</p>}
+          <legend className="pr-2 text-sm font-medium text-gray-700">{text.enabledPlugins}</legend>
+          {pluginError && <p role="alert" className="text-sm text-red-700">{text.cannotLoadPlugins}</p>}
+          {!plugins && !pluginError && <p className="text-sm text-gray-500">{pluginText.loading}</p>}
+          {plugins?.length === 0 && <p className="text-sm text-gray-500">{text.installPlugins}</p>}
           {plugins?.map((plugin) => (
             <label key={plugin.id} className="flex items-start gap-2 rounded-md border border-gray-200 p-2.5 text-sm">
               <input
@@ -266,24 +270,24 @@ export function NodePropertiesPanel({
           {missing.map((id) => (
             <label key={id} className="flex items-center gap-2 rounded-md border border-amber-200 bg-amber-50 p-2.5 text-sm text-amber-900">
               <input type="checkbox" checked onChange={() => togglePlugin(id, false)} className="accent-blue-600" />
-              <span className="min-w-0 break-words">{id}（未安装）</span>
+              <span className="min-w-0 break-words">{text.pluginNotInstalled(id)}</span>
             </label>
           ))}
         </fieldset>
 
-        {saveError && <p id="agent-save-error" role="alert" className="break-words text-sm text-red-700">{saveError}</p>}
+        {saveError && <p id="agent-save-error" role="alert" className="break-words text-sm text-red-700">{errorText(saveError, messages)}</p>}
         {!readOnly && <div className="flex gap-2 pt-4 border-t border-gray-200">
           <button
             onClick={() => void save()}
             className="flex-1 px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:opacity-50"
           >
-            {saving ? '正在校验…' : '保存'}
+            {saving ? text.validating : common.save}
           </button>
           <button
             onClick={onClose}
             className="px-4 py-2 text-gray-700 border border-gray-300 rounded-lg hover:bg-gray-50"
           >
-            取消
+            {common.cancel}
           </button>
         </div>}
       </fieldset>

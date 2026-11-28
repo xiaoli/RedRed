@@ -1,4 +1,8 @@
-use crate::{agent, plugins};
+use crate::{
+    agent,
+    locale::{message, Locale},
+    plugins,
+};
 use futures_util::{stream::FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -250,15 +254,25 @@ impl WorkflowRun {
     }
 }
 
-fn schedule(nodes: &[Node], edges: &[Edge]) -> Result<Schedule, String> {
+fn schedule(nodes: &[Node], edges: &[Edge], locale: Locale) -> Result<Schedule, String> {
     if nodes.is_empty() {
-        return Err("工作流需要至少一个节点".into());
+        return Err(locale
+            .text(
+                "A workflow needs at least one node.",
+                "工作流需要至少一个节点",
+            )
+            .into());
     }
 
     let mut indices = HashMap::new();
     for (index, node) in nodes.iter().enumerate() {
         if node.id.trim().is_empty() || indices.insert(node.id.as_str(), index).is_some() {
-            return Err(format!("节点 ID 为空或重复：{}", node.id));
+            return Err(message!(
+                locale,
+                "Empty or duplicate node ID: {}",
+                "节点 ID 为空或重复：{}",
+                node.id
+            ));
         }
     }
 
@@ -268,37 +282,55 @@ fn schedule(nodes: &[Node], edges: &[Edge]) -> Result<Schedule, String> {
     };
     let mut seen = HashSet::new();
     for edge in edges {
-        let source = *indices
-            .get(edge.source.as_str())
-            .ok_or_else(|| format!("连线引用了不存在的节点「{}」", edge.source))?;
-        let target = *indices
-            .get(edge.target.as_str())
-            .ok_or_else(|| format!("连线引用了不存在的节点「{}」", edge.target))?;
+        let source = *indices.get(edge.source.as_str()).ok_or_else(|| {
+            message!(
+                locale,
+                "A connection refers to missing node “{}”.",
+                "连线引用了不存在的节点「{}」",
+                edge.source
+            )
+        })?;
+        let target = *indices.get(edge.target.as_str()).ok_or_else(|| {
+            message!(
+                locale,
+                "A connection refers to missing node “{}”.",
+                "连线引用了不存在的节点「{}」",
+                edge.target
+            )
+        })?;
         let branch = match (&nodes[source].kind, edge.source_handle.as_deref()) {
             (NodeKind::Condition { .. }, Some("true")) => Some(Branch::True),
             (NodeKind::Condition { .. }, Some("false")) => Some(Branch::False),
             (NodeKind::Condition { label, .. }, _) => {
-                return Err(format!(
+                return Err(message!(
+                    locale,
+                    "Connections from condition “{label}” must use the Yes or No branch.",
                     "条件节点「{label}」的连线必须从「是」或「否」出口引出"
                 ));
             }
             _ => None,
         };
         if !seen.insert((source, target, branch)) {
-            return Err(format!(
+            return Err(message!(
+                locale,
+                "There are duplicate connections from “{}” to “{}”.",
                 "「{}」到「{}」存在重复连线",
                 nodes[source].label(),
                 nodes[target].label()
             ));
         }
         if matches!(nodes[source].kind, NodeKind::Output { .. }) {
-            return Err(format!(
+            return Err(message!(
+                locale,
+                "Output node “{}” cannot have outgoing connections.",
                 "输出节点「{}」不能连接到后续节点",
                 nodes[source].label()
             ));
         }
         if matches!(nodes[target].kind, NodeKind::Input { .. }) {
-            return Err(format!(
+            return Err(message!(
+                locale,
+                "Input node “{}” cannot have incoming connections.",
                 "输入节点「{}」不能接收入站连线",
                 nodes[target].label()
             ));
@@ -312,13 +344,26 @@ fn schedule(nodes: &[Node], edges: &[Edge]) -> Result<Schedule, String> {
     for (index, node) in nodes.iter().enumerate() {
         match &node.kind {
             NodeKind::Output { .. } if remaining[index] == 0 => {
-                return Err(format!("输出节点「{}」需要连接上游节点", node.label()));
+                return Err(message!(
+                    locale,
+                    "Connect an upstream node to output “{}”.",
+                    "输出节点「{}」需要连接上游节点",
+                    node.label()
+                ));
             }
             NodeKind::Condition { label, .. } if remaining[index] != 1 => {
-                return Err(format!("条件节点「{label}」需要连接一个上游节点"));
+                return Err(message!(
+                    locale,
+                    "Condition “{label}” requires one upstream node.",
+                    "条件节点「{label}」需要连接一个上游节点"
+                ));
             }
             NodeKind::Condition { label, field } if field.trim().is_empty() => {
-                return Err(format!("请为条件节点「{label}」填写布尔字段名"));
+                return Err(message!(
+                    locale,
+                    "Enter a boolean field name for condition “{label}”.",
+                    "请为条件节点「{label}」填写布尔字段名"
+                ));
             }
             _ => {}
         }
@@ -333,7 +378,12 @@ fn schedule(nodes: &[Node], edges: &[Edge]) -> Result<Schedule, String> {
         schedule.release_dependents(index, &mut remaining, &mut ready);
     }
     if visited != nodes.len() {
-        return Err("工作流存在环路，请检查节点连线".into());
+        return Err(locale
+            .text(
+                "The workflow contains a cycle. Check the node connections.",
+                "工作流存在环路，请检查节点连线",
+            )
+            .into());
     }
     Ok(schedule)
 }
@@ -341,6 +391,7 @@ fn schedule(nodes: &[Node], edges: &[Edge]) -> Result<Schedule, String> {
 fn resolve_plugins(
     request: &WorkflowRequest,
     directory: &Path,
+    locale: Locale,
 ) -> Result<Vec<plugins::Plugin>, String> {
     let names = request
         .nodes
@@ -351,7 +402,7 @@ fn resolve_plugins(
         })
         .flatten()
         .collect::<Vec<_>>();
-    plugins::resolve(directory, &names)
+    plugins::resolve(directory, &names, locale)
 }
 
 fn node_input(
@@ -399,6 +450,7 @@ async fn execute_node(
     node: &Node,
     input: agent::AgentResult,
     installed: &HashMap<&str, &plugins::Plugin>,
+    locale: Locale,
 ) -> Result<(agent::AgentResult, Option<Branch>), String> {
     match &node.kind {
         NodeKind::Agent { config, .. } => {
@@ -409,22 +461,32 @@ async fn execute_node(
                 .filter(|name| seen.insert(name.as_str()))
                 .map(|name| installed[name.as_str()])
                 .collect::<Vec<_>>();
-            let result = agent::execute(config, &input.output, &active).await?;
+            let result = agent::execute(config, &input.output, &active, locale).await?;
             Ok((result, None))
         }
         NodeKind::Condition { field, .. } => {
             let json = input
                 .json_output
                 .as_ref()
-                .ok_or("条件需要上游提供经过校验的 JSON 输出，请检查上游 Agent 的输出格式")?;
+                .ok_or(locale.text("The condition requires validated JSON from upstream. Check the upstream Agent’s output format.", "条件需要上游提供经过校验的 JSON 输出，请检查上游 Agent 的输出格式"))?;
             let field = field.trim();
-            let value = json
-                .get(field)
-                .ok_or_else(|| format!("上游 JSON 缺少字段「{field}」"))?;
+            let value = json.get(field).ok_or_else(|| {
+                message!(
+                    locale,
+                    "Upstream JSON is missing the field “{field}”.",
+                    "上游 JSON 缺少字段「{field}」"
+                )
+            })?;
             let branch = match value.as_bool() {
                 Some(true) => Branch::True,
                 Some(false) => Branch::False,
-                None => return Err(format!("上游 JSON 的字段「{field}」须为布尔值")),
+                None => {
+                    return Err(message!(
+                        locale,
+                        "The field “{field}” in the upstream JSON must be a boolean.",
+                        "上游 JSON 的字段「{field}」须为布尔值"
+                    ))
+                }
             };
             Ok((input, Some(branch)))
         }
@@ -437,6 +499,7 @@ pub async fn execute(
     directory: &Path,
     run: &mut WorkflowRun,
     cancellation: &CancellationToken,
+    locale: Locale,
     mut on_update: impl FnMut(&WorkflowRun, usize),
 ) {
     if cancellation.is_cancelled() {
@@ -444,8 +507,8 @@ pub async fn execute(
         return;
     }
 
-    let prepared = schedule(&request.nodes, &request.edges).and_then(|schedule| {
-        resolve_plugins(&request, directory).map(|plugins| (schedule, plugins))
+    let prepared = schedule(&request.nodes, &request.edges, locale).and_then(|schedule| {
+        resolve_plugins(&request, directory, locale).map(|plugins| (schedule, plugins))
     });
     let (schedule, installed) = match prepared {
         Ok(prepared) => prepared,
@@ -499,7 +562,8 @@ pub async fn execute(
             run.nodes[index].status = NodeStatus::Running;
             run.nodes[index].started_at = Some(now());
             on_update(run, index);
-            running.push(async move { (index, execute_node(node, input, installed).await) });
+            running
+                .push(async move { (index, execute_node(node, input, installed, locale).await) });
         }
         if cancellation.is_cancelled() {
             break RunStatus::Cancelled;

@@ -1,9 +1,11 @@
 import { Handle, Position, type NodeProps } from '@xyflow/react';
 import { Bot } from 'lucide-react';
+import { useMessages } from '../../lib/i18n';
 import type { AgentNodeData } from '../../types';
 import { CanvasRunBadge } from '../CanvasRunStatus';
 
 export function AgentNode({ id, data, selected }: NodeProps) {
+  const { canvas, node: text } = useMessages();
   const node = data as AgentNodeData;
   return (
     <div
@@ -15,14 +17,14 @@ export function AgentNode({ id, data, selected }: NodeProps) {
 
       <div className="mb-2 flex items-center gap-2">
         <Bot className="h-5 w-5 shrink-0 text-blue-600" />
-        <div className="max-w-52 break-words text-sm font-semibold">{node.label || 'Agent'}</div>
+        <div className="max-w-52 break-words text-sm font-semibold">{node.label || canvas.types.agent}</div>
         <CanvasRunBadge id={id} />
       </div>
 
       <div className="text-xs text-gray-600 space-y-1">
-        <div className="font-medium">{node.role || '未设置角色'}</div>
-        <div className="text-gray-500">{node.modelId || '未选择模型'}</div>
-        {!!node.pluginIds?.length && <div>{node.pluginIds.length} 个插件</div>}
+        <div className="font-medium">{node.role || text.noRole}</div>
+        <div className="text-gray-500">{node.modelId || text.noModel}</div>
+        {!!node.pluginIds?.length && <div>{text.pluginCount(node.pluginIds.length)}</div>}
       </div>
 
       <Handle type="source" position={Position.Bottom} className="w-3 h-3" />

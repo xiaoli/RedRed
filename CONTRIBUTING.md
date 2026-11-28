@@ -20,5 +20,6 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml
 - [src](src/) 包含画布、系统设置、节点属性、工作流导入导出和状态管理。
 - [src-tauri/src](src-tauri/src/) 包含桌面命令、插件管理、Agent 执行器、工作流调度、工作流列表和运行记录。
 - [examples](examples/) 包含应用内置的工作流示例和插件目录。
+- [src/locales](src/locales/) 维护英中文案和示例的英文文本。修改界面文案时同步两套语言表，示例用原节点 ID 对应译文。Rust 诊断通过操作发起时的语言选择对应文案。
 
 报告问题时请带上操作系统、Node.js 和 Rust 版本、复现步骤、预期行为与实际行为。发布日志或样例前，请检查模型密钥、连接凭据和个人目录路径。

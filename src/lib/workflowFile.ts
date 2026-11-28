@@ -1,14 +1,17 @@
 import type { ReasoningParams, Workflow, WorkflowEdge, WorkflowNode } from '../types';
+import { LocalizedError, type Messages } from './i18n';
 
-function object(value: unknown, label: string): Record<string, unknown> {
+type FieldLabel = (messages: Messages['file']) => string;
+
+function object(value: unknown, label: FieldLabel): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    throw new Error(label + '须为对象');
+    throw new LocalizedError(({ file }) => file.mustBeObject(label(file)));
   }
   return value as Record<string, unknown>;
 }
 
-function nonempty(value: unknown, label: string): string {
-  if (typeof value !== 'string' || !value.trim()) throw new Error(label + '不能为空');
+function nonempty(value: unknown, label: FieldLabel): string {
+  if (typeof value !== 'string' || !value.trim()) throw new LocalizedError(({ file }) => file.mustHaveText(label(file)));
   return value;
 }
 
@@ -22,7 +25,7 @@ function number(value: unknown): number | undefined {
 
 function reasoningParams(value: unknown): ReasoningParams | undefined {
   if (value == null) return undefined;
-  const data = object(value, '推理参数');
+  const data = object(value, (file) => file.reasoning);
   const type = data.type;
   if (type === 'temperature' && typeof data.value === 'number' && data.value >= 0 && data.value <= 2) {
     return { type, value: data.value };
@@ -35,25 +38,25 @@ function reasoningParams(value: unknown): ReasoningParams | undefined {
     if (effort === 'low' || effort === 'medium' || effort === 'high') return { type, effort };
     if (type === 'claude-effort' && (effort === 'xhigh' || effort === 'max')) return { type, effort };
   }
-  throw new Error('工作流含有无效的推理参数');
+  throw new LocalizedError(({ file }) => file.badReasoning);
 }
 
 function readNode(value: unknown): WorkflowNode {
-  const node = object(value, '节点');
-  const id = nonempty(node.id, '节点 ID');
+  const node = object(value, (file) => file.node);
+  const id = nonempty(node.id, (file) => file.nodeId);
   const type = node.type;
-  const point = object(node.position, '节点位置');
+  const point = object(node.position, (file) => file.position);
   const x = number(point.x);
   const y = number(point.y);
-  if (x === undefined || y === undefined) throw new Error('节点「' + id + '」的位置无效');
+  if (x === undefined || y === undefined) throw new LocalizedError(({ file }) => file.badPosition(id));
   const position = { x, y };
-  const data = object(node.data, '节点配置');
+  const data = object(node.data, (file) => file.nodeData);
   const label = text(data.label, id);
   switch (type) {
     case 'agent': {
       const pluginIds = data.pluginIds ?? [];
       if (!Array.isArray(pluginIds) || pluginIds.some((entry) => typeof entry !== 'string' || !entry.trim())) {
-        throw new Error('节点「' + label + '」的插件 ID 列表无效');
+        throw new LocalizedError(({ file }) => file.badPlugins(label));
       }
       return {
         id, type, position,
@@ -67,7 +70,7 @@ function readNode(value: unknown): WorkflowNode {
           pluginIds,
           outputSchema: data.outputSchema == null
             ? undefined
-            : object(data.outputSchema, '节点「' + label + '」的输出 Schema'),
+            : object(data.outputSchema, (file) => file.nodeSchema(label)),
         },
       };
     }
@@ -78,23 +81,23 @@ function readNode(value: unknown): WorkflowNode {
     case 'condition':
       return { id, type, position, data: { label, field: text(data.field) } };
     default:
-      throw new Error('节点「' + id + '」的类型不受支持');
+      throw new LocalizedError(({ file }) => file.badType(id));
   }
 }
 
 function readEdge(value: unknown, nodes: Map<string, WorkflowNode>): WorkflowEdge {
-  const edge = object(value, '连线');
-  const source = nonempty(edge.source, '连线起点');
-  const target = nonempty(edge.target, '连线终点');
+  const edge = object(value, (file) => file.edge);
+  const source = nonempty(edge.source, (file) => file.edgeSource);
+  const target = nonempty(edge.target, (file) => file.edgeTarget);
   const sourceNode = nodes.get(source);
-  if (!sourceNode || !nodes.has(target)) throw new Error('连线引用了不存在的节点');
+  if (!sourceNode || !nodes.has(target)) throw new LocalizedError(({ file }) => file.missingEndpoint);
   const sourceHandle = typeof edge.sourceHandle === 'string' ? edge.sourceHandle : undefined;
   if (sourceNode.type === 'condition' && sourceHandle !== 'true' && sourceHandle !== 'false') {
-    throw new Error('条件节点「' + sourceNode.data.label + '」的连线必须从「是」或「否」出口引出');
+    throw new LocalizedError(({ file }) => file.badBranch(sourceNode.data.label));
   }
-  const data = edge.data == null ? undefined : object(edge.data, '连线设置');
+  const data = edge.data == null ? undefined : object(edge.data, (file) => file.edgeSettings);
   return {
-    id: nonempty(edge.id, '连线 ID'),
+    id: nonempty(edge.id, (file) => file.edgeId),
     source,
     target,
     sourceHandle,
@@ -109,22 +112,22 @@ export function createId(prefix: string): string {
 }
 
 export function normalizeWorkflow(value: unknown): Workflow {
-  const workflow = object(value, '工作流');
-  const metadata = object(workflow.metadata, '工作流信息');
+  const workflow = object(value, (file) => file.workflow);
+  const metadata = object(workflow.metadata, (file) => file.metadata);
   if (!Array.isArray(workflow.nodes) || !Array.isArray(workflow.edges)) {
-    throw new Error('工作流需要节点和连线列表');
+    throw new LocalizedError(({ file }) => file.missingGraph);
   }
   const nodes = workflow.nodes.map(readNode);
   const nodesById = new Map(nodes.map((node) => [node.id, node]));
-  if (nodesById.size !== nodes.length) throw new Error('工作流含有重复的节点 ID');
+  if (nodesById.size !== nodes.length) throw new LocalizedError(({ file }) => file.duplicateNodes);
   const edges = workflow.edges.map((edge) => readEdge(edge, nodesById));
-  if (new Set(edges.map((edge) => edge.id)).size !== edges.length) throw new Error('工作流含有重复的连线 ID');
+  if (new Set(edges.map((edge) => edge.id)).size !== edges.length) throw new LocalizedError(({ file }) => file.duplicateEdges);
   const createdAt = text(metadata.createdAt) || new Date().toISOString();
   return {
     id: text(workflow.id) || createId('workflow'),
     version: text(workflow.version, '1.0'),
     metadata: {
-      name: nonempty(metadata.name, '工作流名称'),
+      name: nonempty(metadata.name, (file) => file.workflowName),
       description: text(metadata.description),
       author: typeof metadata.author === 'string' ? metadata.author : undefined,
       tags: Array.isArray(metadata.tags) ? metadata.tags.filter((tag): tag is string => typeof tag === 'string') : undefined,
@@ -141,7 +144,7 @@ export function parseWorkflow(contents: string): Workflow {
   try {
     value = JSON.parse(contents);
   } catch {
-    throw new Error('工作流文件不是有效的 JSON');
+    throw new LocalizedError(({ file }) => file.invalidJson);
   }
   return normalizeWorkflow(value);
 }

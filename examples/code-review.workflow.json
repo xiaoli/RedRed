@@ -27,7 +27,7 @@
         "label": "代码审查员",
         "role": "高级代码审查专家",
         "modelId": "openai/gpt-4.1-mini",
-        "systemPrompt": "按已启用的审查技能检查输入源码，输出具体问题和验证方式。",
+        "systemPrompt": "按已启用的审查技能检查输入源码，用简体中文输出具体问题和验证方式。",
         "reasoningParams": { "type": "temperature", "value": 0.3 },
         "pluginIds": ["code-review"]
       }
@@ -40,7 +40,7 @@
         "label": "代码重构员",
         "role": "代码重构专家",
         "modelId": "openai/gpt-4.1-mini",
-        "systemPrompt": "参考源码和上游审查意见，给出改动摘要、修改后的代码和验证方法。",
+        "systemPrompt": "参考源码和上游审查意见，用简体中文说明改动摘要和验证方法，并给出修改后的代码。",
         "reasoningParams": { "type": "temperature", "value": 0.2 },
         "pluginIds": []
       }
