@@ -1,0 +1,31 @@
+[package]
+name = "redred"
+version = "0.1.0"
+description = "Visual multi-agent workflow orchestration platform"
+authors = ["RedRed Team"]
+edition = "2021"
+rust-version = "1.90"
+
+[build-dependencies]
+tauri-build = { version = "2.0", features = [] }
+
+[dependencies]
+tauri = { version = "2.0", features = [] }
+tauri-plugin-dialog = "2.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+futures-util = "0.3"
+reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls"] }
+rmcp = { version = "3.12", default-features = false, features = ["client", "reqwest-native-tls", "transport-streamable-http-client-reqwest"] }
+jsonschema = { version = "0.63", default-features = false }
+tempfile = "3"
+yaml_serde = "0.10"
+
+[dev-dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+
+[lib]
+name = "redred_lib"
+crate-type = ["staticlib", "cdylib", "lib"]

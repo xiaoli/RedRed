@@ -1,0 +1,538 @@
+use crate::{agent, plugins};
+use futures_util::{stream::FuturesUnordered, StreamExt};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use tokio_util::sync::CancellationToken;
+
+const MAX_PARALLEL_NODES: usize = 4;
+
+#[derive(Deserialize)]
+pub struct WorkflowRequest {
+    nodes: Vec<Node>,
+    edges: Vec<Edge>,
+    #[serde(default)]
+    inputs: HashMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct Node {
+    id: String,
+    #[serde(flatten)]
+    kind: NodeKind,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "lowercase")]
+enum NodeKind {
+    Agent {
+        label: String,
+        #[serde(flatten)]
+        config: agent::AgentConfig,
+    },
+    Input {
+        label: String,
+        #[serde(rename = "defaultValue", default)]
+        default_value: String,
+    },
+    Output {
+        label: String,
+    },
+    Condition {
+        label: String,
+        field: String,
+    },
+}
+
+impl Node {
+    fn label(&self) -> &str {
+        match &self.kind {
+            NodeKind::Agent { label, .. }
+            | NodeKind::Input { label, .. }
+            | NodeKind::Output { label }
+            | NodeKind::Condition { label, .. } => label,
+        }
+    }
+
+    fn node_type(&self) -> NodeType {
+        match self.kind {
+            NodeKind::Agent { .. } => NodeType::Agent,
+            NodeKind::Input { .. } => NodeType::Input,
+            NodeKind::Output { .. } => NodeType::Output,
+            NodeKind::Condition { .. } => NodeType::Condition,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Edge {
+    source: String,
+    target: String,
+    source_handle: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Branch {
+    True,
+    False,
+}
+
+#[derive(Clone)]
+struct IncomingEdge {
+    source: usize,
+    branch: Option<Branch>,
+}
+
+struct Schedule {
+    upstream: Vec<Vec<IncomingEdge>>,
+    downstream: Vec<Vec<usize>>,
+}
+
+impl Schedule {
+    fn release_dependents(
+        &self,
+        index: usize,
+        remaining: &mut [usize],
+        ready: &mut VecDeque<usize>,
+    ) {
+        for &target in &self.downstream[index] {
+            remaining[target] -= 1;
+            if remaining[target] == 0 {
+                ready.push_back(target);
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunIdentity {
+    pub id: String,
+    pub workflow_id: String,
+    pub workflow_name: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RunStatus {
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+    Interrupted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NodeStatus {
+    Waiting,
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+    Skipped,
+    Interrupted,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum NodeType {
+    Agent,
+    Input,
+    Output,
+    Condition,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeRun {
+    pub id: String,
+    pub label: String,
+    node_type: NodeType,
+    pub status: NodeStatus,
+    pub started_at: Option<u64>,
+    pub finished_at: Option<u64>,
+    pub result: Option<agent::AgentResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_branch: Option<Branch>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunSummary {
+    pub id: String,
+    pub workflow_id: String,
+    pub workflow_name: String,
+    pub status: RunStatus,
+    pub started_at: u64,
+    pub finished_at: Option<u64>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowRun {
+    #[serde(flatten)]
+    pub summary: RunSummary,
+    pub nodes: Vec<NodeRun>,
+    pub error: Option<String>,
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+impl WorkflowRun {
+    pub fn new(identity: RunIdentity, request: &WorkflowRequest) -> Self {
+        Self {
+            summary: RunSummary {
+                id: identity.id,
+                workflow_id: identity.workflow_id,
+                workflow_name: identity.workflow_name,
+                status: RunStatus::Running,
+                started_at: now(),
+                finished_at: None,
+            },
+            nodes: request
+                .nodes
+                .iter()
+                .map(|node| NodeRun {
+                    id: node.id.clone(),
+                    label: node.label().to_owned(),
+                    node_type: node.node_type(),
+                    status: NodeStatus::Waiting,
+                    started_at: None,
+                    finished_at: None,
+                    result: None,
+                    selected_branch: None,
+                    error: None,
+                })
+                .collect(),
+            error: None,
+        }
+    }
+
+    fn finish(&mut self, status: RunStatus) {
+        self.summary.status = status;
+        let finished = now();
+        self.summary.finished_at = Some(finished);
+        for node in &mut self.nodes {
+            node.status = match (node.status, status) {
+                (NodeStatus::Waiting | NodeStatus::Running, RunStatus::Cancelled)
+                | (NodeStatus::Running, RunStatus::Failed) => NodeStatus::Cancelled,
+                (NodeStatus::Waiting, RunStatus::Failed) => NodeStatus::Skipped,
+                _ => continue,
+            };
+            node.finished_at = Some(finished);
+        }
+    }
+
+    pub fn interrupt(&mut self) {
+        if self.summary.status != RunStatus::Running {
+            return;
+        }
+        self.summary.status = RunStatus::Interrupted;
+        for node in &mut self.nodes {
+            node.status = match node.status {
+                NodeStatus::Running => NodeStatus::Interrupted,
+                NodeStatus::Waiting => NodeStatus::Skipped,
+                status => status,
+            };
+        }
+    }
+}
+
+fn schedule(nodes: &[Node], edges: &[Edge]) -> Result<Schedule, String> {
+    if nodes.is_empty() {
+        return Err("工作流需要至少一个节点".into());
+    }
+
+    let mut indices = HashMap::new();
+    for (index, node) in nodes.iter().enumerate() {
+        if node.id.trim().is_empty() || indices.insert(node.id.as_str(), index).is_some() {
+            return Err(format!("节点 ID 为空或重复：{}", node.id));
+        }
+    }
+
+    let mut schedule = Schedule {
+        upstream: vec![Vec::new(); nodes.len()],
+        downstream: vec![Vec::new(); nodes.len()],
+    };
+    let mut seen = HashSet::new();
+    for edge in edges {
+        let source = *indices
+            .get(edge.source.as_str())
+            .ok_or_else(|| format!("连线引用了不存在的节点「{}」", edge.source))?;
+        let target = *indices
+            .get(edge.target.as_str())
+            .ok_or_else(|| format!("连线引用了不存在的节点「{}」", edge.target))?;
+        let branch = match (&nodes[source].kind, edge.source_handle.as_deref()) {
+            (NodeKind::Condition { .. }, Some("true")) => Some(Branch::True),
+            (NodeKind::Condition { .. }, Some("false")) => Some(Branch::False),
+            (NodeKind::Condition { label, .. }, _) => {
+                return Err(format!(
+                    "条件节点「{label}」的连线必须从「是」或「否」出口引出"
+                ));
+            }
+            _ => None,
+        };
+        if !seen.insert((source, target, branch)) {
+            return Err(format!(
+                "「{}」到「{}」存在重复连线",
+                nodes[source].label(),
+                nodes[target].label()
+            ));
+        }
+        if matches!(nodes[source].kind, NodeKind::Output { .. }) {
+            return Err(format!(
+                "输出节点「{}」不能连接到后续节点",
+                nodes[source].label()
+            ));
+        }
+        if matches!(nodes[target].kind, NodeKind::Input { .. }) {
+            return Err(format!(
+                "输入节点「{}」不能接收入站连线",
+                nodes[target].label()
+            ));
+        }
+        schedule.upstream[target].push(IncomingEdge { source, branch });
+        schedule.downstream[source].push(target);
+    }
+
+    let mut remaining = schedule.upstream.iter().map(Vec::len).collect::<Vec<_>>();
+    let mut ready = VecDeque::new();
+    for (index, node) in nodes.iter().enumerate() {
+        match &node.kind {
+            NodeKind::Output { .. } if remaining[index] == 0 => {
+                return Err(format!("输出节点「{}」需要连接上游节点", node.label()));
+            }
+            NodeKind::Condition { label, .. } if remaining[index] != 1 => {
+                return Err(format!("条件节点「{label}」需要连接一个上游节点"));
+            }
+            NodeKind::Condition { label, field } if field.trim().is_empty() => {
+                return Err(format!("请为条件节点「{label}」填写布尔字段名"));
+            }
+            _ => {}
+        }
+        if remaining[index] == 0 {
+            ready.push_back(index);
+        }
+    }
+
+    let mut visited = 0;
+    while let Some(index) = ready.pop_front() {
+        visited += 1;
+        schedule.release_dependents(index, &mut remaining, &mut ready);
+    }
+    if visited != nodes.len() {
+        return Err("工作流存在环路，请检查节点连线".into());
+    }
+    Ok(schedule)
+}
+
+fn resolve_plugins(
+    request: &WorkflowRequest,
+    directory: &Path,
+) -> Result<Vec<plugins::Plugin>, String> {
+    let names = request
+        .nodes
+        .iter()
+        .filter_map(|node| match &node.kind {
+            NodeKind::Agent { config, .. } => Some(config.plugin_ids.iter().cloned()),
+            _ => None,
+        })
+        .flatten()
+        .collect::<Vec<_>>();
+    plugins::resolve(directory, &names)
+}
+
+fn node_input(
+    node: &Node,
+    input_override: Option<&String>,
+    run: &WorkflowRun,
+    sources: &[usize],
+) -> agent::AgentResult {
+    let source_result = |source: usize| {
+        let node = &run.nodes[source];
+        node.result.as_ref().expect("upstream node has completed")
+    };
+    let output = match sources {
+        [] => input_override.cloned().unwrap_or_else(|| match &node.kind {
+            NodeKind::Input { default_value, .. } => default_value.clone(),
+            _ => String::new(),
+        }),
+        [source] => {
+            let result = source_result(*source);
+            return agent::AgentResult {
+                output: result.output.clone(),
+                json_output: result.json_output.clone(),
+                ..Default::default()
+            };
+        }
+        _ => sources
+            .iter()
+            .map(|&source| {
+                format!(
+                    "{}\n{}",
+                    run.nodes[source].label,
+                    source_result(source).output
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+    };
+    agent::AgentResult {
+        output,
+        ..Default::default()
+    }
+}
+
+async fn execute_node(
+    node: &Node,
+    input: agent::AgentResult,
+    installed: &HashMap<&str, &plugins::Plugin>,
+) -> Result<(agent::AgentResult, Option<Branch>), String> {
+    match &node.kind {
+        NodeKind::Agent { config, .. } => {
+            let mut seen = HashSet::new();
+            let active = config
+                .plugin_ids
+                .iter()
+                .filter(|name| seen.insert(name.as_str()))
+                .map(|name| installed[name.as_str()])
+                .collect::<Vec<_>>();
+            let result = agent::execute(config, &input.output, &active).await?;
+            Ok((result, None))
+        }
+        NodeKind::Condition { field, .. } => {
+            let json = input
+                .json_output
+                .as_ref()
+                .ok_or("条件需要上游提供经过校验的 JSON 输出，请检查上游 Agent 的输出格式")?;
+            let field = field.trim();
+            let value = json
+                .get(field)
+                .ok_or_else(|| format!("上游 JSON 缺少字段「{field}」"))?;
+            let branch = match value.as_bool() {
+                Some(true) => Branch::True,
+                Some(false) => Branch::False,
+                None => return Err(format!("上游 JSON 的字段「{field}」须为布尔值")),
+            };
+            Ok((input, Some(branch)))
+        }
+        NodeKind::Input { .. } | NodeKind::Output { .. } => Ok((input, None)),
+    }
+}
+
+pub async fn execute(
+    request: WorkflowRequest,
+    directory: &Path,
+    run: &mut WorkflowRun,
+    cancellation: &CancellationToken,
+    mut on_update: impl FnMut(&WorkflowRun, usize),
+) {
+    if cancellation.is_cancelled() {
+        run.finish(RunStatus::Cancelled);
+        return;
+    }
+
+    let prepared = schedule(&request.nodes, &request.edges).and_then(|schedule| {
+        resolve_plugins(&request, directory).map(|plugins| (schedule, plugins))
+    });
+    let (schedule, installed) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            run.error = Some(error);
+            run.finish(RunStatus::Failed);
+            return;
+        }
+    };
+    let installed = installed
+        .iter()
+        .map(|plugin| (plugin.name.as_str(), plugin))
+        .collect::<HashMap<_, _>>();
+
+    let mut remaining = schedule.upstream.iter().map(Vec::len).collect::<Vec<_>>();
+    let mut ready = remaining
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &count)| (count == 0).then_some(index))
+        .collect::<VecDeque<_>>();
+    let mut running = FuturesUnordered::new();
+
+    let status = loop {
+        while running.len() < MAX_PARALLEL_NODES && !cancellation.is_cancelled() {
+            let Some(index) = ready.pop_front() else {
+                break;
+            };
+            let incoming = &schedule.upstream[index];
+            // Each incoming edge is settled, including edges on branches that were skipped.
+            let sources = incoming
+                .iter()
+                .filter_map(|edge| {
+                    let source = &run.nodes[edge.source];
+                    (source.status == NodeStatus::Completed
+                        && source.selected_branch == edge.branch)
+                        .then_some(edge.source)
+                })
+                .collect::<Vec<_>>();
+            if !incoming.is_empty() && sources.is_empty() {
+                run.nodes[index].status = NodeStatus::Skipped;
+                run.nodes[index].finished_at = Some(now());
+                on_update(run, index);
+                schedule.release_dependents(index, &mut remaining, &mut ready);
+                continue;
+            }
+            let node = &request.nodes[index];
+            let input_override = request.inputs.get(&node.id);
+            let input = node_input(node, input_override, run, &sources);
+            let installed = &installed;
+
+            run.nodes[index].status = NodeStatus::Running;
+            run.nodes[index].started_at = Some(now());
+            on_update(run, index);
+            running.push(async move { (index, execute_node(node, input, installed).await) });
+        }
+        if cancellation.is_cancelled() {
+            break RunStatus::Cancelled;
+        }
+        if running.is_empty() && ready.is_empty() {
+            break RunStatus::Completed;
+        }
+
+        let (index, result) = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => break RunStatus::Cancelled,
+            result = running.next() => result.expect("at least one running node"),
+        };
+        let node = &mut run.nodes[index];
+        node.finished_at = Some(now());
+        match result {
+            Ok((result, branch)) => {
+                node.status = NodeStatus::Completed;
+                node.result = Some(result);
+                node.selected_branch = branch;
+                on_update(run, index);
+                schedule.release_dependents(index, &mut remaining, &mut ready);
+            }
+            Err(error) => {
+                node.status = NodeStatus::Failed;
+                node.error = Some(error);
+                on_update(run, index);
+                break RunStatus::Failed;
+            }
+        }
+    };
+
+    // Dropping the remaining futures stops local requests before returning the report.
+    drop(running);
+    run.finish(status);
+}

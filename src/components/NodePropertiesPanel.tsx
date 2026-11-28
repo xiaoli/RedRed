@@ -1,0 +1,292 @@
+import { useState } from 'react';
+import { X } from 'lucide-react';
+import { validateAgentOutputSchema } from '../lib/api';
+import { useSystemStore } from '../stores/useSystemStore';
+import { ReasoningParamsEditor } from './ReasoningParamsEditor';
+import { getModelReasoningType, getDefaultReasoningParams } from '../utils/modelConfig';
+import type { AgentNodeData, PluginSummary, ReasoningParams } from '../types';
+
+interface NodePropertiesPanelProps {
+  nodeData: AgentNodeData;
+  plugins: PluginSummary[] | null;
+  pluginError: string | null;
+  readOnly?: boolean;
+  onClose: () => void;
+  onSave: (data: AgentNodeData) => void;
+}
+
+function outputSchemaText(data: AgentNodeData) {
+  return JSON.stringify(data.outputSchema ?? { type: 'object' }, null, 2);
+}
+
+export function NodePropertiesPanel({
+  nodeData,
+  plugins,
+  pluginError,
+  readOnly = false,
+  onClose,
+  onSave,
+}: NodePropertiesPanelProps) {
+  const { config } = useSystemStore();
+  const [savedData, setSavedData] = useState(nodeData);
+  const [formData, setFormData] = useState(nodeData);
+  const [outputFormat, setOutputFormat] = useState(nodeData.outputSchema ? 'json' : 'text');
+  const [schemaText, setSchemaText] = useState(() => outputSchemaText(nodeData));
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+
+  if (savedData !== nodeData) {
+    setSavedData(nodeData);
+    setFormData(nodeData);
+    setOutputFormat(nodeData.outputSchema ? 'json' : 'text');
+    setSchemaText(outputSchemaText(nodeData));
+    setSaveError(null);
+  }
+
+  // 获取所有可用模型
+  const availableModels = config.providers.flatMap((provider) =>
+    provider.models.map((model) => ({
+      id: `${provider.id}/${model.id}`,
+      name: `${model.name} (${provider.name})`,
+      providerId: provider.id,
+      providerName: provider.name,
+      reasoningType: model.reasoningType || getModelReasoningType(model.id),
+    }))
+  );
+
+  // 当前选中模型的推理类型
+  const selectedModel = availableModels.find((m) => m.id === formData.modelId);
+  const currentReasoningType = selectedModel?.reasoningType || 'temperature';
+  const reasoning = formData.reasoningParams ??
+    (currentReasoningType === 'temperature' && formData.temperature !== undefined
+      ? { type: 'temperature' as const, value: formData.temperature }
+      : getDefaultReasoningParams(currentReasoningType));
+  const enabled = formData.pluginIds ?? [];
+  const missing = plugins ? enabled.filter((id) => !plugins.some((plugin) => plugin.id === id)) : [];
+
+  const togglePlugin = (id: string, checked: boolean) => {
+    const next = checked ? [...enabled, id] : enabled.filter((value) => value !== id);
+    setFormData({ ...formData, pluginIds: next });
+  };
+
+  // 处理模型切换
+  const handleModelChange = (modelId: string) => {
+    const model = availableModels.find((m) => m.id === modelId);
+    setFormData({
+      ...formData,
+      modelId,
+      reasoningParams: model ? getDefaultReasoningParams(model.reasoningType) : undefined,
+    });
+  };
+
+  // 处理推理参数变化
+  const handleReasoningParamsChange = (params: ReasoningParams) => {
+    setFormData({
+      ...formData,
+      reasoningParams: params,
+    });
+  };
+
+  async function save() {
+    setSaveError(null);
+    const data = selectedModel ? { ...formData, reasoningParams: reasoning } : { ...formData };
+    if (outputFormat === 'text') {
+      onSave({ ...data, outputSchema: undefined });
+      return;
+    }
+    let schema: unknown;
+    try {
+      schema = JSON.parse(schemaText);
+    } catch {
+      setSaveError('请输入有效的 JSON Schema。');
+      return;
+    }
+    if (!schema || typeof schema !== 'object' || Array.isArray(schema)) {
+      setSaveError('输出 Schema 须为 JSON 对象。');
+      return;
+    }
+    const outputSchema = schema as Record<string, unknown>;
+    setSaving(true);
+    try {
+      await validateAgentOutputSchema(outputSchema);
+      onSave({ ...data, outputSchema });
+    } catch (problem) {
+      setSaveError(problem instanceof Error ? problem.message : String(problem));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <aside className="w-80 shrink-0 border-l border-gray-200 bg-white overflow-y-auto lg:w-96">
+      {/* Header */}
+      <div className="sticky top-0 bg-white border-b border-gray-200 px-4 py-3 flex items-center justify-between">
+        <h3 className="font-semibold text-gray-800">节点属性</h3>
+        <button onClick={onClose} aria-label="关闭节点属性" className="text-gray-500 hover:text-gray-700">
+          <X className="w-5 h-5" />
+        </button>
+      </div>
+
+      {/* Content */}
+      <fieldset disabled={saving || readOnly} className="p-4 space-y-4">
+        {/* Label */}
+        <div>
+          <label htmlFor="agent-label" className="block text-sm font-medium text-gray-700 mb-1">
+            节点名称
+          </label>
+          <input
+            id="agent-label"
+            type="text"
+            value={formData.label || ''}
+            onChange={(e) => setFormData({ ...formData, label: e.target.value })}
+            className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+          />
+        </div>
+
+        <div className="space-y-2">
+          <label htmlFor="agent-output-format" className="block text-sm font-medium text-gray-700">输出格式</label>
+          <select
+            id="agent-output-format"
+            value={outputFormat}
+            onChange={(event) => { setOutputFormat(event.target.value); setSaveError(null); }}
+            className="w-full rounded-lg border border-gray-300 px-3 py-2 focus:outline-none focus:ring-2 focus:ring-blue-500"
+          >
+            <option value="text">文本</option>
+            <option value="json">JSON 对象</option>
+          </select>
+          {outputFormat === 'json' && (
+            <>
+              <label htmlFor="agent-output-schema" className="block text-sm font-medium text-gray-700">JSON Schema</label>
+              <textarea
+                id="agent-output-schema"
+                value={schemaText}
+                onChange={(event) => { setSchemaText(event.target.value); setSaveError(null); }}
+                spellCheck={false}
+                rows={7}
+                aria-invalid={saveError ? true : undefined}
+                aria-describedby={saveError ? 'agent-save-error' : undefined}
+                className="block w-full rounded-lg border border-gray-300 px-3 py-2 font-mono text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+              />
+            </>
+          )}
+        </div>
+
+        {/* Role */}
+        <div>
+          <label htmlFor="agent-role" className="block text-sm font-medium text-gray-700 mb-1">
+            角色描述
+          </label>
+          <input
+            id="agent-role"
+            type="text"
+            value={formData.role || ''}
+            onChange={(e) => setFormData({ ...formData, role: e.target.value })}
+            placeholder="如: 高级代码审查专家"
+            className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+          />
+        </div>
+
+        {/* Model Selection */}
+        <div>
+          <label htmlFor="agent-model" className="block text-sm font-medium text-gray-700 mb-1">
+            使用模型
+          </label>
+          {availableModels.length > 0 ? (
+            <select
+              id="agent-model"
+              value={formData.modelId || ''}
+              onChange={(e) => handleModelChange(e.target.value)}
+              className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+            >
+              <option value="">选择模型</option>
+              {formData.modelId && !selectedModel && (
+                <option value={formData.modelId}>{formData.modelId}（未配置）</option>
+              )}
+              {availableModels.map((model) => (
+                <option key={model.id} value={model.id}>
+                  {model.name}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <div className="p-3 bg-yellow-50 border border-yellow-200 rounded-lg text-sm text-yellow-800">
+              还没有配置Provider，请先在设置中添加
+            </div>
+          )}
+        </div>
+
+        {/* System Prompt */}
+        <div>
+          <label htmlFor="agent-prompt" className="block text-sm font-medium text-gray-700 mb-1">
+            系统提示词
+          </label>
+          <textarea
+            id="agent-prompt"
+            value={formData.systemPrompt || ''}
+            onChange={(e) => setFormData({ ...formData, systemPrompt: e.target.value })}
+            placeholder="定义Agent的职责、风格和行为规则..."
+            rows={8}
+            className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 font-mono text-sm"
+          />
+        </div>
+
+        {/* Reasoning Parameters (根据模型动态显示) */}
+        {selectedModel && (
+          <div className="border-t border-gray-200 pt-4">
+            <ReasoningParamsEditor
+              type={currentReasoningType}
+              value={reasoning}
+              onChange={handleReasoningParamsChange}
+            />
+            {currentReasoningType === 'gemini-thinking' && (
+              <p className="mt-2 text-xs text-gray-600">通过当前接口运行时，使用提供商的默认思考预算。</p>
+            )}
+          </div>
+        )}
+
+        <fieldset className="space-y-2 border-t border-gray-200 pt-3">
+          <legend className="pr-2 text-sm font-medium text-gray-700">启用插件</legend>
+          {pluginError && <p role="alert" className="text-sm text-red-700">无法读取插件。请在系统设置中重试。</p>}
+          {!plugins && !pluginError && <p className="text-sm text-gray-500">正在读取插件…</p>}
+          {plugins?.length === 0 && <p className="text-sm text-gray-500">在系统设置的「插件」中安装。</p>}
+          {plugins?.map((plugin) => (
+            <label key={plugin.id} className="flex items-start gap-2 rounded-md border border-gray-200 p-2.5 text-sm">
+              <input
+                type="checkbox"
+                checked={enabled.includes(plugin.id)}
+                onChange={(event) => togglePlugin(plugin.id, event.target.checked)}
+                className="mt-1 accent-blue-600"
+              />
+              <span className="min-w-0 break-words">
+                <span className="block font-medium text-gray-800">{plugin.id}</span>
+                {plugin.description && <span className="block text-xs text-gray-600">{plugin.description}</span>}
+              </span>
+            </label>
+          ))}
+          {missing.map((id) => (
+            <label key={id} className="flex items-center gap-2 rounded-md border border-amber-200 bg-amber-50 p-2.5 text-sm text-amber-900">
+              <input type="checkbox" checked onChange={() => togglePlugin(id, false)} className="accent-blue-600" />
+              <span className="min-w-0 break-words">{id}（未安装）</span>
+            </label>
+          ))}
+        </fieldset>
+
+        {saveError && <p id="agent-save-error" role="alert" className="break-words text-sm text-red-700">{saveError}</p>}
+        {!readOnly && <div className="flex gap-2 pt-4 border-t border-gray-200">
+          <button
+            onClick={() => void save()}
+            className="flex-1 px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:opacity-50"
+          >
+            {saving ? '正在校验…' : '保存'}
+          </button>
+          <button
+            onClick={onClose}
+            className="px-4 py-2 text-gray-700 border border-gray-300 rounded-lg hover:bg-gray-50"
+          >
+            取消
+          </button>
+        </div>}
+      </fieldset>
+    </aside>
+  );
+}

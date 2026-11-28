@@ -1,0 +1,873 @@
+use crate::{
+    history, plugins,
+    workflow::{self, NodeRun, NodeStatus, RunIdentity, RunStatus, WorkflowRun},
+};
+use axum::{
+    extract::{Path as RoutePath, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::post,
+    Json, Router,
+};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    sync::{mpsc, Notify, Semaphore},
+    task::JoinHandle,
+    time::timeout,
+};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Clone)]
+struct Requests {
+    model: Arc<Mutex<Vec<Value>>>,
+    tools: Arc<Mutex<Vec<(String, Value)>>>,
+    arrived: Arc<Notify>,
+    release: Arc<Semaphore>,
+    release_failure: Arc<Notify>,
+}
+
+impl Default for Requests {
+    fn default() -> Self {
+        Self {
+            model: Default::default(),
+            tools: Default::default(),
+            arrived: Default::default(),
+            release: Arc::new(Semaphore::new(0)),
+            release_failure: Default::default(),
+        }
+    }
+}
+
+impl Requests {
+    async fn wait_for_models(&self, count: usize) {
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let arrived = self.arrived.notified();
+                if self.model.lock().unwrap().len() >= count {
+                    break;
+                }
+                arrived.await;
+            }
+        })
+        .await
+        .expect("expected model requests");
+    }
+}
+
+struct MockServices {
+    url: String,
+    requests: Requests,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl MockServices {
+    async fn start() -> Self {
+        let requests = Requests::default();
+        let app = Router::new()
+            .route("/v1/chat/completions", post(mock_model))
+            .route("/mcp/{server}", post(mock_mcp))
+            .with_state(requests.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Self {
+            url,
+            requests,
+            task,
+        }
+    }
+}
+
+impl Drop for MockServices {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn mock_model(State(requests): State<Requests>, Json(request): Json<Value>) -> Response {
+    requests.model.lock().unwrap().push(request.clone());
+    requests.arrived.notify_one();
+    let messages = request["messages"].as_array().unwrap();
+    let last = messages.last().unwrap();
+    let message = match request["model"].as_str() {
+        Some("review") if last["role"] == "user" => {
+            let tools = request["tools"].as_array().unwrap();
+            let invalid_batch = last["content"] == "invalid-batch";
+            let calls = tools
+                .iter()
+                .enumerate()
+                .map(|(index, tool)| {
+                    let value = if invalid_batch && index == 1 {
+                        json!(false)
+                    } else {
+                        json!("source")
+                    };
+                    json!({
+                        "type": "function",
+                        "id": format!("lint-{index}"),
+                        "function": {
+                            "name": tool["function"]["name"],
+                            "arguments": json!({ "source": value }).to_string(),
+                        },
+                    })
+                })
+                .collect::<Vec<_>>();
+            json!({ "role": "assistant", "content": null, "tool_calls": calls })
+        }
+        Some("review") => json!({ "role": "assistant", "content": "代码审查意见" }),
+        Some("revise") => json!({ "role": "assistant", "content": "重构建议" }),
+        Some("echo") => json!({ "role": "assistant", "content": last["content"] }),
+        Some("notes-actions") => {
+            let has_actions = last["content"].as_str().unwrap().contains("小林");
+            let actions = if has_actions {
+                json!([{ "task": "发出邀请", "owner": "小林", "due": "周一" }])
+            } else {
+                json!([])
+            };
+            json!({
+                "role": "assistant",
+                "content": json!({ "has_action_items": has_actions, "action_items": actions }).to_string()
+            })
+        }
+        Some("hold") => {
+            requests.release.acquire().await.unwrap().forget();
+            json!({ "role": "assistant", "content": "慢分支结果" })
+        }
+        Some("quick") => json!({ "role": "assistant", "content": "快分支结果" }),
+        Some("merge") => json!({ "role": "assistant", "content": "汇总结果" }),
+        Some("fail") => {
+            requests.release_failure.notified().await;
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "test failure model-secret-for-test" })),
+            )
+                .into_response();
+        }
+        _ => unreachable!("unexpected test model"),
+    };
+    Json(json!({ "choices": [{ "message": message }] })).into_response()
+}
+
+async fn mock_mcp(
+    State(requests): State<Requests>,
+    RoutePath(server): RoutePath<String>,
+    Json(request): Json<Value>,
+) -> Response {
+    let id = &request["id"];
+    let result = match request["method"].as_str() {
+        Some("server/discover") => {
+            return Json(json!({
+                "jsonrpc": "2.0", "id": id,
+                "error": { "code": -32601, "message": "Method not found" },
+            }))
+            .into_response();
+        }
+        Some("initialize") => json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": { "tools": {} },
+            "serverInfo": { "name": server, "version": "1.0.0" },
+        }),
+        Some("notifications/initialized") => return StatusCode::ACCEPTED.into_response(),
+        Some("tools/list") => json!({
+            "tools": [{
+                "name": "lint",
+                "description": "检查输入源码",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "source": { "type": "string" } },
+                    "required": ["source"],
+                },
+            }],
+        }),
+        Some("tools/call") => {
+            requests
+                .tools
+                .lock()
+                .unwrap()
+                .push((server.clone(), request["params"].clone()));
+            json!({ "content": [{ "type": "text", "text": server }] })
+        }
+        _ => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    Json(json!({ "jsonrpc": "2.0", "id": id, "result": result })).into_response()
+}
+
+fn test_plugins(directory: &Path, url: &str) {
+    let skill_package =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/plugins/code-review");
+    plugins::install(directory, &skill_package).unwrap();
+    for server in ["left", "right"] {
+        let package = tempfile::tempdir().unwrap();
+        fs::write(
+            package.path().join("plugin.json"),
+            json!({
+                "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+                "name": format!("{server}-tools"),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            package.path().join("mcp.json"),
+            json!({
+                "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+                "mcpServers": { "linter": {
+                    "type": "streamable-http",
+                    "url": format!("{url}/mcp/{server}"),
+                }},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        plugins::install(directory, package.path()).unwrap();
+    }
+}
+
+fn example_request(url: &str, input: &str) -> Value {
+    let mut request: Value =
+        serde_json::from_str(include_str!("../../examples/code-review.workflow.json")).unwrap();
+    request["inputs"] = json!({ "input-1": input });
+    for node in request["nodes"].as_array_mut().unwrap() {
+        match node["id"].as_str() {
+            Some("agent-1") => {
+                node["data"]["modelId"] = json!("review");
+                node["data"]["apiKey"] = json!("");
+                node["data"]["baseUrl"] = json!(format!("{url}/v1"));
+                node["data"]["pluginIds"] = json!(["code-review", "left-tools", "right-tools"]);
+            }
+            Some("agent-2") => {
+                node["data"]["modelId"] = json!("revise");
+                node["data"]["apiKey"] = json!("");
+                node["data"]["baseUrl"] = json!(format!("{url}/v1"));
+                node["data"].as_object_mut().unwrap().remove("pluginIds");
+            }
+            _ => {}
+        }
+    }
+    request
+}
+
+const RUN_ID: &str = "run-00000000000000000000000000000001";
+
+fn test_run(request: &workflow::WorkflowRequest) -> WorkflowRun {
+    WorkflowRun::new(
+        RunIdentity {
+            id: RUN_ID.into(),
+            workflow_id: "test-workflow".into(),
+            workflow_name: "测试工作流".into(),
+        },
+        request,
+    )
+}
+
+async fn run_request(value: Value, directory: &Path) -> WorkflowRun {
+    let request = serde_json::from_value(value).unwrap();
+    let mut run = test_run(&request);
+    workflow::execute(
+        request,
+        directory,
+        &mut run,
+        &CancellationToken::new(),
+        |_, _| {},
+    )
+    .await;
+    run
+}
+
+#[tokio::test]
+async fn workflow_routes_same_named_tools_and_keeps_plugins_per_agent() {
+    let services = MockServices::start().await;
+    let directory = tempfile::tempdir().unwrap();
+    test_plugins(directory.path(), &services.url);
+    assert_eq!(plugins::list(directory.path()).unwrap().len(), 3);
+    let report = run_request(example_request(&services.url, "source"), directory.path()).await;
+    let report = serde_json::to_value(report).unwrap();
+    assert_eq!(report["status"], "completed", "{report}");
+    assert_eq!(
+        report["nodes"][1]["result"]["skills"],
+        json!(["code-review/review-checklist"])
+    );
+    assert_eq!(
+        report["nodes"][1]["result"]["toolCalls"],
+        json!(["left-tools/linter/lint", "right-tools/linter/lint"])
+    );
+    assert_eq!(report["nodes"][2]["result"]["skills"], json!([]));
+    assert_eq!(report["nodes"][3]["result"]["output"], "重构建议");
+
+    let models = services.requests.model.lock().unwrap();
+    assert_eq!(models.len(), 3);
+    assert!(models[0]["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("review-checklist"));
+    assert_ne!(
+        models[0]["tools"][0]["function"]["name"],
+        models[0]["tools"][1]["function"]["name"]
+    );
+    let replies = &models[1]["messages"];
+    assert_eq!(replies[3]["tool_call_id"], "lint-0");
+    assert_eq!(replies[4]["tool_call_id"], "lint-1");
+    for (index, endpoint) in ["left", "right"].into_iter().enumerate() {
+        let content: Value =
+            serde_json::from_str(replies[3 + index]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(content["content"][0]["text"], endpoint);
+    }
+    assert!(models[2].get("tools").is_none());
+    assert!(!models[2]["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("review-checklist"));
+    assert_eq!(
+        models[2]["messages"][1]["content"],
+        "代码输入\nsource\n\n代码审查员\n代码审查意见"
+    );
+    let tools = services.requests.tools.lock().unwrap();
+    assert_eq!(tools.len(), 2);
+    for ((server, params), expected) in tools.iter().zip(["left", "right"]) {
+        assert_eq!(server, expected);
+        assert_eq!(params["name"], "lint");
+        assert_eq!(params["arguments"], json!({ "source": "source" }));
+    }
+}
+
+#[tokio::test]
+async fn invalid_tool_arguments_stop_the_batch_before_any_call() {
+    let services = MockServices::start().await;
+    let directory = tempfile::tempdir().unwrap();
+    test_plugins(directory.path(), &services.url);
+    let report = run_request(
+        example_request(&services.url, "invalid-batch"),
+        directory.path(),
+    )
+    .await;
+    assert_eq!(report.summary.status, RunStatus::Failed);
+    assert_eq!(report.nodes[0].status, NodeStatus::Completed);
+    assert_eq!(report.nodes[1].status, NodeStatus::Failed);
+    assert!(report.nodes[1]
+        .error
+        .as_deref()
+        .unwrap()
+        .contains("参数无效"));
+    assert_eq!(report.nodes[2].status, NodeStatus::Skipped);
+    assert_eq!(report.nodes[3].status, NodeStatus::Skipped);
+    assert!(services.requests.tools.lock().unwrap().is_empty());
+    assert_eq!(services.requests.model.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn workflow_rejects_cycles_and_uninstalled_plugins_before_model_requests() {
+    let services = MockServices::start().await;
+    let directory = tempfile::tempdir().unwrap();
+    let mut request = example_request(&services.url, "source");
+    request["edges"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "source": "agent-2", "target": "agent-1" }));
+    let result = run_request(request.clone(), directory.path()).await;
+    assert_eq!(result.summary.status, RunStatus::Failed);
+    assert!(result.error.unwrap().contains("环路"));
+    assert!(result
+        .nodes
+        .iter()
+        .all(|node| node.status == NodeStatus::Skipped));
+
+    request["edges"].as_array_mut().unwrap().pop();
+    test_plugins(directory.path(), &services.url);
+    plugins::uninstall(directory.path(), "code-review").unwrap();
+    let result = run_request(request, directory.path()).await;
+    assert_eq!(result.summary.status, RunStatus::Failed);
+    assert!(result.error.unwrap().contains("code-review"));
+    assert!(services.requests.model.lock().unwrap().is_empty());
+}
+
+fn agent_node(id: &str, model: &str, url: &str) -> Value {
+    json!({
+        "id": id,
+        "type": "agent",
+        "data": {
+            "label": id, "modelId": model, "role": "", "systemPrompt": "",
+            "apiKey": "model-secret-for-test", "baseUrl": format!("{url}/v1"),
+        }
+    })
+}
+
+fn branching_request(url: &str, merge_model: &str) -> Value {
+    json!({
+        "nodes": [
+            {"id": "source", "type": "input", "data": {"label": "来源", "defaultValue": "内容"}},
+            agent_node("slow", "hold", url),
+            agent_node("fast", "quick", url),
+            agent_node("merge", merge_model, url),
+            {"id": "output", "type": "output", "data": {"label": "输出"}},
+        ],
+        "edges": [
+            {"source": "source", "target": "slow"},
+            {"source": "source", "target": "fast"},
+            {"source": "slow", "target": "merge"},
+            {"source": "fast", "target": "merge"},
+            {"source": "merge", "target": "output"},
+        ],
+    })
+}
+
+fn start_run(
+    value: Value,
+    directory: PathBuf,
+    cancellation: CancellationToken,
+    checkpoint: bool,
+) -> (JoinHandle<WorkflowRun>, mpsc::UnboundedReceiver<NodeRun>) {
+    let (updates, receiver) = mpsc::unbounded_channel();
+    let task = tokio::spawn(async move {
+        let request = serde_json::from_value(value).unwrap();
+        let mut run = test_run(&request);
+        let runs = directory.join("runs");
+        if checkpoint {
+            history::save(&runs, &run, false).unwrap();
+        }
+        workflow::execute(
+            request,
+            &directory.join("plugins"),
+            &mut run,
+            &cancellation,
+            |run, index| {
+                assert!(
+                    run.nodes
+                        .iter()
+                        .filter(|node| node.status == NodeStatus::Running)
+                        .count()
+                        <= 4
+                );
+                if checkpoint {
+                    history::save(&runs, run, true).unwrap();
+                }
+                updates.send(run.nodes[index].clone()).unwrap();
+            },
+        )
+        .await;
+        if checkpoint {
+            history::save(&runs, &run, true).unwrap();
+        }
+        run
+    });
+    (task, receiver)
+}
+
+async fn wait_for_node(
+    updates: &mut mpsc::UnboundedReceiver<NodeRun>,
+    id: &str,
+    status: NodeStatus,
+) {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let update = updates.recv().await.expect("node update");
+            if update.id == id && update.status == status {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("expected node status");
+}
+
+async fn finish(task: JoinHandle<WorkflowRun>) -> WorkflowRun {
+    timeout(Duration::from_secs(5), task)
+        .await
+        .expect("workflow finished")
+        .unwrap()
+}
+
+#[tokio::test]
+async fn independent_branches_overlap_and_merge_in_edge_order() {
+    let services = MockServices::start().await;
+    let directory = tempfile::tempdir().unwrap();
+    let (task, mut updates) = start_run(
+        branching_request(&services.url, "merge"),
+        directory.path().to_owned(),
+        CancellationToken::new(),
+        false,
+    );
+    // Both branch models must receive a request while the slow one remains blocked.
+    services.requests.wait_for_models(2).await;
+    wait_for_node(&mut updates, "fast", NodeStatus::Completed).await;
+    assert_eq!(services.requests.model.lock().unwrap().len(), 2);
+    services.requests.release.add_permits(1);
+
+    let run = finish(task).await;
+    assert_eq!(run.summary.status, RunStatus::Completed);
+    assert!(run
+        .nodes
+        .iter()
+        .all(|node| node.status == NodeStatus::Completed));
+    assert_eq!(run.nodes[4].result.as_ref().unwrap().output, "汇总结果");
+    let models = services.requests.model.lock().unwrap();
+    assert_eq!(models.len(), 3);
+    assert_eq!(models[2]["model"], "merge");
+    assert_eq!(
+        models[2]["messages"][0]["content"],
+        "slow\n慢分支结果\n\nfast\n快分支结果"
+    );
+}
+
+#[tokio::test]
+async fn scheduler_limits_parallel_work_and_runs_remaining_nodes() {
+    let services = MockServices::start().await;
+    let directory = tempfile::tempdir().unwrap();
+    let nodes: Vec<_> = (0..6)
+        .map(|i| agent_node(&format!("node-{i}"), "hold", &services.url))
+        .collect();
+    let (task, _updates) = start_run(
+        json!({ "nodes": nodes, "edges": [] }),
+        directory.path().to_owned(),
+        CancellationToken::new(),
+        false,
+    );
+    services.requests.wait_for_models(4).await;
+    assert_eq!(services.requests.model.lock().unwrap().len(), 4);
+    services.requests.release.add_permits(1);
+    services.requests.wait_for_models(5).await;
+    assert_eq!(services.requests.model.lock().unwrap().len(), 5);
+    services.requests.release.add_permits(5);
+    let run = finish(task).await;
+    assert_eq!(run.summary.status, RunStatus::Completed);
+    assert_eq!(services.requests.model.lock().unwrap().len(), 6);
+}
+
+#[tokio::test]
+async fn cancellation_keeps_completed_nodes_and_history() {
+    let services = MockServices::start().await;
+    let directory = tempfile::tempdir().unwrap();
+    let cancellation = CancellationToken::new();
+    let (task, mut updates) = start_run(
+        branching_request(&services.url, "merge"),
+        directory.path().to_owned(),
+        cancellation.clone(),
+        true,
+    );
+    services.requests.wait_for_models(2).await;
+    wait_for_node(&mut updates, "fast", NodeStatus::Completed).await;
+    cancellation.cancel();
+    let run = finish(task).await;
+    assert_eq!(run.summary.status, RunStatus::Cancelled);
+    assert_eq!(run.nodes[0].status, NodeStatus::Completed);
+    assert_eq!(run.nodes[1].status, NodeStatus::Cancelled);
+    assert_eq!(run.nodes[2].status, NodeStatus::Completed);
+    assert_eq!(run.nodes[3].status, NodeStatus::Cancelled);
+    assert_eq!(run.nodes[4].status, NodeStatus::Cancelled);
+    assert!(run.summary.finished_at.is_some());
+    assert_eq!(services.requests.model.lock().unwrap().len(), 2);
+
+    let runs = directory.path().join("runs");
+    let saved = history::read(&runs, RUN_ID, None).unwrap();
+    assert_eq!(saved.summary.status, RunStatus::Cancelled);
+    assert_eq!(saved.nodes[2].result.as_ref().unwrap().output, "快分支结果");
+    let contents = fs::read_to_string(runs.join(format!("{RUN_ID}.json"))).unwrap();
+    assert!(!contents.contains("model-secret-for-test"));
+    assert!(!contents.contains(&services.url));
+    assert!(!contents.contains("apiKey"));
+    let history = history::list(&runs, None).unwrap();
+    assert_eq!(history.runs.len(), 1);
+    assert_eq!(history.runs[0].status, RunStatus::Cancelled);
+    assert_eq!(history.unreadable, 0);
+    assert_eq!(
+        history::save(&runs, &saved, false).unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert!(history::delete(&runs, "../escape").is_err());
+    history::delete(&runs, RUN_ID).unwrap();
+    assert!(history::list(&runs, None).unwrap().runs.is_empty());
+}
+
+#[tokio::test]
+async fn failure_stops_pending_branches_and_redacts_connection_details() {
+    let services = MockServices::start().await;
+    let directory = tempfile::tempdir().unwrap();
+    let mut request = branching_request(&services.url, "fail");
+    // The failure depends on the fast branch alone, so it can occur while the other is running.
+    request["edges"].as_array_mut().unwrap().remove(2);
+    let (task, _updates) = start_run(
+        request,
+        directory.path().to_owned(),
+        CancellationToken::new(),
+        true,
+    );
+    services.requests.wait_for_models(3).await;
+    services.requests.release_failure.notify_one();
+    let run = finish(task).await;
+    assert_eq!(run.summary.status, RunStatus::Failed);
+    assert_eq!(run.nodes[0].status, NodeStatus::Completed);
+    assert_eq!(run.nodes[1].status, NodeStatus::Cancelled);
+    assert_eq!(run.nodes[2].status, NodeStatus::Completed);
+    assert_eq!(run.nodes[3].status, NodeStatus::Failed);
+    assert_eq!(run.nodes[4].status, NodeStatus::Skipped);
+    let error = run.nodes[3].error.as_deref().unwrap();
+    assert!(error.contains("test failure"));
+    assert!(!error.contains("model-secret-for-test"));
+    assert_eq!(services.requests.model.lock().unwrap().len(), 3);
+    let saved = history::read(&directory.path().join("runs"), RUN_ID, None).unwrap();
+    assert_eq!(saved.nodes[3].error.as_deref(), Some(error));
+}
+
+#[tokio::test]
+async fn unfinished_history_is_reopened_as_interrupted() {
+    let services = MockServices::start().await;
+    let directory = tempfile::tempdir().unwrap();
+    let (task, mut updates) = start_run(
+        branching_request(&services.url, "merge"),
+        directory.path().to_owned(),
+        CancellationToken::new(),
+        true,
+    );
+    services.requests.wait_for_models(2).await;
+    wait_for_node(&mut updates, "fast", NodeStatus::Completed).await;
+    let runs = directory.path().join("runs");
+    assert_eq!(
+        history::list(&runs, Some(RUN_ID)).unwrap().runs[0].status,
+        RunStatus::Running
+    );
+    task.abort();
+    assert!(matches!(task.await, Err(error) if error.is_cancelled()));
+    let restored = history::read(&runs, RUN_ID, None).unwrap();
+    assert_eq!(restored.summary.status, RunStatus::Interrupted);
+    assert_eq!(restored.nodes[0].status, NodeStatus::Completed);
+    assert_eq!(restored.nodes[1].status, NodeStatus::Interrupted);
+    assert_eq!(restored.nodes[2].status, NodeStatus::Completed);
+    assert_eq!(restored.nodes[3].status, NodeStatus::Skipped);
+    assert_eq!(
+        restored.nodes[2].result.as_ref().unwrap().output,
+        "快分支结果"
+    );
+    assert_eq!(
+        history::list(&runs, None).unwrap().runs[0].status,
+        RunStatus::Interrupted
+    );
+    fs::write(
+        runs.join("run-00000000000000000000000000000002.json"),
+        "invalid json",
+    )
+    .unwrap();
+    let listed = history::list(&runs, None).unwrap();
+    assert_eq!(listed.runs.len(), 1);
+    assert_eq!(listed.unreadable, 1);
+}
+
+#[tokio::test]
+async fn meeting_example_runs_both_routes_and_reopens_the_selected_branch() {
+    let services = MockServices::start().await;
+    let example: Value =
+        serde_json::from_str(include_str!("../../examples/parallel-notes.workflow.json")).unwrap();
+    for selected in [true, false] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut request = example.clone();
+        if !selected {
+            request["inputs"] = json!({ "notes": "本次会议没有待办。" });
+        }
+        for node in request["nodes"].as_array_mut().unwrap() {
+            let model = match node["id"].as_str() {
+                Some("decisions") => "hold",
+                Some("actions") => "notes-actions",
+                Some("checklist") => "quick",
+                Some("combine") => "merge",
+                _ => continue,
+            };
+            node["data"]["modelId"] = json!(model);
+            node["data"]["apiKey"] = json!("");
+            node["data"]["baseUrl"] = json!(format!("{}/v1", services.url));
+        }
+        let (task, mut updates) = start_run(
+            request,
+            directory.path().to_owned(),
+            CancellationToken::new(),
+            true,
+        );
+        let checklist_status = if selected {
+            NodeStatus::Completed
+        } else {
+            NodeStatus::Skipped
+        };
+        wait_for_node(&mut updates, "checklist", checklist_status).await;
+        assert!(!services
+            .requests
+            .model
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["model"] == "merge"));
+        services.requests.release.add_permits(1);
+        let run = finish(task).await;
+        assert_eq!(run.summary.status, RunStatus::Completed);
+        assert_eq!(run.nodes[4].status, checklist_status);
+        assert_eq!(run.nodes[4].started_at.is_some(), selected);
+        let result = run.nodes[3].result.as_ref().unwrap();
+        assert_eq!(
+            result.json_output.as_ref().unwrap()["has_action_items"],
+            selected
+        );
+        let expected = if selected {
+            "提取决策\n慢分支结果\n\n生成行动清单\n快分支结果".to_owned()
+        } else {
+            format!("提取决策\n慢分支结果\n\n有待办？\n{}", result.output)
+        };
+        let model_requests = std::mem::take(&mut *services.requests.model.lock().unwrap());
+        assert_eq!(model_requests.len(), if selected { 4 } else { 3 });
+        assert_eq!(
+            model_requests.last().unwrap()["messages"][1]["content"],
+            expected
+        );
+        let extractor = model_requests
+            .iter()
+            .find(|entry| entry["model"] == "notes-actions")
+            .unwrap();
+        assert!(extractor["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("JSON Schema"));
+        let saved = history::read(&directory.path().join("runs"), RUN_ID, None).unwrap();
+        assert_eq!(
+            saved.nodes[3].selected_branch,
+            Some(if selected {
+                workflow::Branch::True
+            } else {
+                workflow::Branch::False
+            })
+        );
+        assert_eq!(saved.nodes[4].status, checklist_status);
+        assert_eq!(saved.nodes[6].result.as_ref().unwrap().output, "汇总结果");
+    }
+}
+
+fn condition_request(url: &str, input: &str, schema: Option<Value>) -> Value {
+    let mut source = agent_node("source", "echo", url);
+    if let Some(schema) = schema {
+        source["data"]["outputSchema"] = schema;
+    }
+    json!({
+        "nodes": [
+            source,
+            {"id": "condition", "type": "condition", "data": {"label": "有待办？", "field": "go"}},
+            {"id": "output", "type": "output", "data": {"label": "结果"}},
+        ],
+        "edges": [
+            {"source": "source", "target": "condition"},
+            {"source": "condition", "target": "output", "sourceHandle": "true"},
+            {"source": "condition", "target": "output", "sourceHandle": "false"},
+        ],
+        "inputs": {"source": input},
+    })
+}
+
+#[tokio::test]
+async fn inactive_branches_skip_descendants_and_forward_json_once_to_shared_target() {
+    let services = MockServices::start().await;
+    let directory = tempfile::tempdir().unwrap();
+    let input = r#"{ "go": true }"#;
+    let mut request = condition_request(&services.url, input, Some(json!({"type": "object"})));
+    request["nodes"].as_array_mut().unwrap().extend([
+        json!({"id": "nested", "type": "condition", "data": {"label": "二级条件", "field": "go"}}),
+        agent_node("skipped", "quick", &services.url),
+    ]);
+    request["edges"].as_array_mut().unwrap().extend([
+        json!({"source": "condition", "target": "nested", "sourceHandle": "false"}),
+        json!({"source": "nested", "target": "skipped", "sourceHandle": "true"}),
+    ]);
+    let run = run_request(request, directory.path()).await;
+    assert_eq!(run.summary.status, RunStatus::Completed);
+    let output = run.nodes[2].result.as_ref().unwrap();
+    assert_eq!(output.output, input);
+    assert_eq!(output.json_output.as_ref().unwrap()["go"], true);
+    for node in &run.nodes[3..] {
+        assert_eq!(node.status, NodeStatus::Skipped);
+        assert!(node.started_at.is_none() && node.finished_at.is_some() && node.result.is_none());
+    }
+    assert_eq!(services.requests.model.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn condition_reports_missing_field_wrong_type_and_text_input() {
+    let services = MockServices::start().await;
+    let directory = tempfile::tempdir().unwrap();
+    let object_schema = json!({ "type": "object" });
+    for (input, schema, error) in [
+        ("{}", Some(object_schema.clone()), "缺少字段「go」"),
+        (
+            r#"{ "go": "false" }"#,
+            Some(object_schema),
+            "字段「go」须为布尔值",
+        ),
+        (
+            r#"{ "go": true }"#,
+            None,
+            "需要上游提供经过校验的 JSON 输出",
+        ),
+    ] {
+        let request = condition_request(&services.url, input, schema);
+        let run = run_request(request, directory.path()).await;
+        assert_eq!(run.summary.status, RunStatus::Failed);
+        assert_eq!(run.nodes[0].status, NodeStatus::Completed);
+        assert_eq!(run.nodes[1].status, NodeStatus::Failed);
+        assert!(run.nodes[1].error.as_ref().unwrap().contains(error));
+        assert_eq!(run.nodes[2].status, NodeStatus::Skipped);
+    }
+}
+
+#[tokio::test]
+async fn structured_agent_rejects_invalid_schema_and_output() {
+    let services = MockServices::start().await;
+    let directory = tempfile::tempdir().unwrap();
+    let schema = json!({
+        "type": "object",
+        "properties": { "go": { "type": "boolean" } },
+        "required": ["go"],
+    });
+    let invalid = condition_request(&services.url, "{}", Some(json!({"type": "unknown-type"})));
+    let run = run_request(invalid, directory.path()).await;
+    assert_eq!(run.nodes[0].status, NodeStatus::Failed);
+    assert!(run.nodes[0]
+        .error
+        .as_ref()
+        .unwrap()
+        .contains("输出 Schema 无效"));
+    assert!(services.requests.model.lock().unwrap().is_empty());
+
+    for (input, output_schema, error) in [
+        ("not JSON", schema.clone(), "JSON 无效"),
+        ("[]", json!({}), "须为 JSON 对象"),
+        ("{}", schema.clone(), "不符合 JSON Schema（根对象）"),
+        (r#"{ "go": 1 }"#, schema, "不符合 JSON Schema（/go）"),
+    ] {
+        let request = condition_request(&services.url, input, Some(output_schema));
+        let run = run_request(request, directory.path()).await;
+        assert_eq!(run.summary.status, RunStatus::Failed);
+        assert_eq!(run.nodes[0].status, NodeStatus::Failed);
+        assert!(run.nodes[0].error.as_ref().unwrap().contains(error));
+        assert_eq!(run.nodes[1].status, NodeStatus::Skipped);
+    }
+}
+
+#[tokio::test]
+async fn workflow_rejects_invalid_condition_wiring_before_model_requests() {
+    let services = MockServices::start().await;
+    let directory = tempfile::tempdir().unwrap();
+    let request = condition_request(&services.url, "{}", Some(json!({})));
+    let mut missing_upstream = request.clone();
+    missing_upstream["edges"].as_array_mut().unwrap().remove(0);
+    let mut invalid_exit = request.clone();
+    invalid_exit["edges"][1]["sourceHandle"] = json!("maybe");
+    let mut duplicate = request;
+    duplicate["edges"][2]["sourceHandle"] = json!("true");
+    for (request, error) in [
+        (missing_upstream, "需要连接一个上游节点"),
+        (invalid_exit, "必须从「是」或「否」出口引出"),
+        (duplicate, "存在重复连线"),
+    ] {
+        let run = run_request(request, directory.path()).await;
+        assert_eq!(run.summary.status, RunStatus::Failed);
+        assert!(run.error.as_ref().unwrap().contains(error));
+    }
+    assert!(services.requests.model.lock().unwrap().is_empty());
+}

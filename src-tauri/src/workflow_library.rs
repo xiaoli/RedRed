@@ -1,0 +1,128 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    fs::{self, File},
+    io::{self, BufReader, BufWriter, ErrorKind, Write},
+    path::Path,
+};
+
+const FILE_NAME: &str = "workflows.json";
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum SelectionKind {
+    Workflow,
+    Example,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Selection {
+    kind: SelectionKind,
+    id: String,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct Contents {
+    selection: Option<Selection>,
+    workflows: Vec<Value>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct Library {
+    revision: u32,
+    #[serde(flatten)]
+    contents: Contents,
+}
+
+pub fn read(directory: &Path) -> io::Result<Library> {
+    let file = match File::open(directory.join(FILE_NAME)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Library::default()),
+        Err(error) => return Err(error),
+    };
+    serde_json::from_reader(BufReader::new(file))
+        .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))
+}
+
+pub fn save(directory: &Path, revision: u32, contents: Contents) -> io::Result<u32> {
+    fs::create_dir_all(directory)?;
+    // The lock has a stable path while each successful save atomically replaces the JSON file.
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(directory.join("workflows.lock"))?;
+    lock.lock()?;
+    if read(directory)?.revision != revision {
+        return Err(io::Error::other(
+            "另一个窗口已更新工作流列表。请导出未保存的工作流，再重新打开 RedRed。",
+        ));
+    }
+
+    let revision = revision
+        .checked_add(1)
+        .ok_or_else(|| io::Error::other("工作流列表的保存次数已达上限"))?;
+    let library = Library { revision, contents };
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    {
+        let mut writer = BufWriter::new(file.as_file_mut());
+        serde_json::to_writer(&mut writer, &library).map_err(io::Error::other)?;
+        writer.flush()?;
+    }
+    file.as_file().sync_all()?;
+    file.persist(directory.join(FILE_NAME))
+        .map_err(|error| error.error)?;
+    Ok(revision)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn saves_selection_and_workflows_and_rejects_an_outdated_writer() {
+        let directory = tempfile::tempdir().unwrap();
+        let workflow = json!({
+            "id": "workflow-1",
+            "nodes": [{ "type": "condition", "data": { "field": "has_actions" } }],
+            "edges": [{ "sourceHandle": "true" }],
+        });
+        let contents = Contents {
+            selection: Some(Selection {
+                kind: SelectionKind::Workflow,
+                id: "workflow-1".into(),
+            }),
+            workflows: vec![workflow.clone()],
+        };
+        assert_eq!(read(directory.path()).unwrap().revision, 0);
+        assert_eq!(save(directory.path(), 0, contents).unwrap(), 1);
+        assert!(save(directory.path(), 0, Contents::default()).is_err());
+        let library = read(directory.path()).unwrap();
+        assert_eq!(library.revision, 1);
+        assert_eq!(library.contents.selection.unwrap().id, "workflow-1");
+        assert_eq!(library.contents.workflows, [workflow]);
+
+        assert_eq!(save(directory.path(), 1, Contents::default()).unwrap(), 2);
+        assert!(read(directory.path())
+            .unwrap()
+            .contents
+            .workflows
+            .is_empty());
+    }
+
+    #[test]
+    fn preserves_an_unreadable_library() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(FILE_NAME);
+        fs::write(&path, "{").unwrap();
+        assert_eq!(
+            save(directory.path(), 0, Contents::default())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(fs::read_to_string(path).unwrap(), "{");
+    }
+}

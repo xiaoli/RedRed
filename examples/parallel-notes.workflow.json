@@ -1,0 +1,111 @@
+{
+  "id": "parallel-notes",
+  "version": "1.0",
+  "metadata": {
+    "name": "会议纪要整理",
+    "description": "并行提取决策和待办。有待办时生成行动清单，最后汇总为会议纪要。",
+    "createdAt": "2026-11-27T00:00:00.000Z",
+    "updatedAt": "2026-11-27T00:00:00.000Z"
+  },
+  "nodes": [
+    {
+      "id": "notes",
+      "type": "input",
+      "position": { "x": 345, "y": 24 },
+      "data": {
+        "label": "会议记录",
+        "defaultValue": "团队决定把试用版提前到下周三发布，先邀请 5 位用户。小林周一发出邀请，小周周二确认演示环境。价格方案留到下次讨论。"
+      }
+    },
+    {
+      "id": "decisions",
+      "type": "agent",
+      "position": { "x": 598, "y": 142 },
+      "data": {
+        "label": "提取决策",
+        "role": "会议记录整理员",
+        "modelId": "openai/gpt-4.1-mini",
+        "systemPrompt": "从输入中提取已达成的决策和留待讨论的问题。保留原文里的时间和数量。"
+      }
+    },
+    {
+      "id": "actions",
+      "type": "agent",
+      "position": { "x": 146, "y": 142 },
+      "data": {
+        "label": "提取待办",
+        "role": "行动项整理员",
+        "modelId": "openai/gpt-4.1-mini",
+        "systemPrompt": "提取明确的待办、负责人和截止时间。无法确定的负责人或时间用空字符串表示。只有 action_items 至少有一项时，has_action_items 才为 true。已达成的决策和留待讨论的议题不算待办。",
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "has_action_items": { "type": "boolean" },
+            "action_items": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "task": { "type": "string" },
+                  "owner": { "type": "string" },
+                  "due": { "type": "string" }
+                },
+                "required": ["task", "owner", "due"],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": ["has_action_items", "action_items"],
+          "additionalProperties": false,
+          "if": { "properties": { "has_action_items": { "const": true } } },
+          "then": { "properties": { "action_items": { "minItems": 1 } } },
+          "else": { "properties": { "action_items": { "maxItems": 0 } } }
+        }
+      }
+    },
+    {
+      "id": "has-actions",
+      "type": "condition",
+      "position": { "x": 134, "y": 266 },
+      "data": { "label": "有待办？", "field": "has_action_items" }
+    },
+    {
+      "id": "checklist",
+      "type": "agent",
+      "position": { "x": 10, "y": 394 },
+      "data": {
+        "label": "生成行动清单",
+        "role": "会议行动项编辑",
+        "modelId": "openai/gpt-4.1-mini",
+        "systemPrompt": "将上游 JSON 的 action_items 整理成一份可逐条核对的行动清单。保留任务、负责人和截止时间。"
+      }
+    },
+    {
+      "id": "combine",
+      "type": "agent",
+      "position": { "x": 402, "y": 526 },
+      "data": {
+        "label": "汇总纪要",
+        "role": "会议纪要编辑",
+        "modelId": "openai/gpt-4.1-mini",
+        "systemPrompt": "根据上游内容输出简洁的会议纪要，列出决策、待办和待讨论事项。附有行动清单时纳入纪要。上游 JSON 的 has_action_items 为 false 时，待办写「无」。"
+      }
+    },
+    {
+      "id": "summary",
+      "type": "output",
+      "position": { "x": 418, "y": 649 },
+      "data": { "label": "会议纪要" }
+    }
+  ],
+  "edges": [
+    { "id": "notes-decisions", "source": "notes", "target": "decisions" },
+    { "id": "notes-actions", "source": "notes", "target": "actions" },
+    { "id": "decisions-combine", "source": "decisions", "target": "combine" },
+    { "id": "actions-condition", "source": "actions", "target": "has-actions" },
+    { "id": "condition-checklist", "source": "has-actions", "sourceHandle": "true", "target": "checklist" },
+    { "id": "checklist-combine", "source": "checklist", "target": "combine" },
+    { "id": "condition-combine", "source": "has-actions", "sourceHandle": "false", "target": "combine" },
+    { "id": "combine-summary", "source": "combine", "target": "summary" }
+  ]
+}

@@ -1,0 +1,60 @@
+# Agent 与插件
+
+一个工作流包含节点和有向连线。Agent 节点配置模型、角色、系统指令和已启用的插件 ID。插件在应用内安装一次，可以分配给多个节点。
+
+| 术语 | 在 RedRed 中的作用 |
+| --- | --- |
+| Plugin | 可安装和卸载的目录包，包含技能、MCP 连接或两者。 |
+| Skill | `SKILL.md` 中的可复用工作说明。 |
+| MCP 连接 | 一个 MCP 服务器的连接配置。 |
+| Tool | MCP 服务器暴露的可调用操作，有名称、说明和参数结构。 |
+
+## 插件目录
+
+RedRed 使用 Agent Plugins 1.0.0 的目录格式。`plugin.json` 必须存在，`skills/` 和 `mcp.json` 按需提供。首版从每个 `SKILL.md` 读取名称、说明和 Markdown 正文，MCP 连接支持 Streamable HTTP。 [Agent Plugins 规范](https://agent-plugins.org/specification) · [Agent Skills 规范](https://agentskills.io/specification)
+
+```text
+code-review/
+├── plugin.json
+├── skills/
+│   └── review-checklist/
+│       └── SKILL.md
+└── mcp.json
+```
+
+`plugin.json` 声明插件 ID、版本和说明。`name` 是工作流保存的稳定插件 ID。
+
+```json
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "code-review",
+  "version": "0.1.0",
+  "description": "使用统一清单审查代码并整理审查意见。"
+}
+```
+
+技能的 YAML 前置元数据须包含 `name` 和 `description`。名称使用小写字母、数字和连字符，并与目录名一致。可以直接安装仓库附带的技能插件。 [代码审查插件](../examples/plugins/code-review/)
+
+如插件需要调用外部能力，可在同一目录加入 `mcp.json`。下面的地址指向一个需另外运行的本机 MCP 服务。远程连接使用 HTTPS，本机回环地址也可使用 HTTP。 [MCP 传输规范](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports)
+
+```json
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "review-lint": {
+      "type": "streamable-http",
+      "url": "http://127.0.0.1:3101/mcp"
+    }
+  }
+}
+```
+
+## Agent 运行
+
+1. 执行器按节点的 `pluginIds` 读取已安装插件。旧节点缺省使用空列表。缺少插件时，应用会显示相关 ID。
+2. 已启用插件的技能说明加入模型上下文。执行器通过 `tools/list` 读取这些插件的 MCP 工具，并为同名工具分配各自的模型调用名。 [MCP 工具规范](https://modelcontextprotocol.io/specification/2026-07-28/server/tools)
+3. 模型请求工具时，执行器检查工具和输入参数，再向对应的 MCP 服务器发出 `tools/call`。工具结果按调用 ID 回传给模型。节点执行结果显示技能与工具调用记录。 [Chat Completions 工具调用](https://cookbook.openai.com/examples/how_to_call_functions_with_chat_models)
+
+单节点测试和整条工作流调用同一个 Agent 执行器。工作流先检查连线和环路，再按依赖顺序逐个运行节点。单个上游的输出直接传给下游，多个上游的输出按连线顺序附上节点名称后合并。运行失败时会保留已完成节点的结果。
+
+本地安装记录保存解析后的技能文本与连接配置。技能附带的脚本与资料、OAuth、插件更新和独立工具节点留待后续版本。卸载后，引用该 ID 的 Agent 会提示缺少插件，可以重新安装同 ID 的包或取消启用。

@@ -1,0 +1,79 @@
+{
+  "id": "code-review",
+  "version": "1.0",
+  "metadata": {
+    "name": "代码审查流程",
+    "description": "先审查代码，再根据审查意见给出可验证的重构建议。",
+    "author": "RedRed Team",
+    "tags": ["code", "review", "automation"],
+    "createdAt": "2024-01-01T00:00:00.000Z",
+    "updatedAt": "2024-01-01T00:00:00.000Z"
+  },
+  "nodes": [
+    {
+      "id": "input-1",
+      "type": "input",
+      "position": { "x": 100, "y": 100 },
+      "data": {
+        "label": "代码输入",
+        "defaultValue": "function average(numbers) {\n  return numbers.reduce((sum, value) => sum + value, 0) / numbers.length;\n}"
+      }
+    },
+    {
+      "id": "agent-1",
+      "type": "agent",
+      "position": { "x": 100, "y": 250 },
+      "data": {
+        "label": "代码审查员",
+        "role": "高级代码审查专家",
+        "modelId": "openai/gpt-4.1-mini",
+        "systemPrompt": "按已启用的审查技能检查输入源码，输出具体问题和验证方式。",
+        "reasoningParams": { "type": "temperature", "value": 0.3 },
+        "pluginIds": ["code-review"]
+      }
+    },
+    {
+      "id": "agent-2",
+      "type": "agent",
+      "position": { "x": 100, "y": 400 },
+      "data": {
+        "label": "代码重构员",
+        "role": "代码重构专家",
+        "modelId": "openai/gpt-4.1-mini",
+        "systemPrompt": "参考源码和上游审查意见，给出改动摘要、修改后的代码和验证方法。",
+        "reasoningParams": { "type": "temperature", "value": 0.2 },
+        "pluginIds": []
+      }
+    },
+    {
+      "id": "output-1",
+      "type": "output",
+      "position": { "x": 100, "y": 550 },
+      "data": {
+        "label": "审查报告"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "edge-1",
+      "source": "input-1",
+      "target": "agent-1"
+    },
+    {
+      "id": "edge-2",
+      "source": "input-1",
+      "target": "agent-2"
+    },
+    {
+      "id": "edge-3",
+      "source": "agent-1",
+      "target": "agent-2"
+    },
+    {
+      "id": "edge-4",
+      "source": "agent-2",
+      "target": "output-1"
+    }
+  ]
+}
