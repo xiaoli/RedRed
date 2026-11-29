@@ -29,6 +29,7 @@
     "active": true,
     "targets": "all",
     "resources": {
+      "../THIRD_PARTY_NOTICES.txt": "THIRD_PARTY_NOTICES.txt",
       "../examples/plugins/code-review/plugin.json": "examples/plugins/code-review/plugin.json",
       "../examples/plugins/code-review/skills/review-checklist/SKILL.md": "examples/plugins/code-review/skills/review-checklist/SKILL.md"
     },

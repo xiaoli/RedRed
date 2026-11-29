@@ -157,6 +157,13 @@ async fn execute_agent_node(
 }
 
 #[tauri::command]
+async fn test_model_connection(
+    config: agent::ModelConnectionConfig,
+) -> Result<(), agent::ModelConnectionError> {
+    agent::test_model_connection(&config, agent::MODEL_CONNECTION_TIMEOUT).await
+}
+
+#[tauri::command]
 async fn execute_workflow(
     app: AppHandle,
     active: State<'_, ActiveWorkflow>,
@@ -345,6 +352,7 @@ pub fn run() {
             uninstall_plugin,
             validate_agent_output_schema,
             execute_agent_node,
+            test_model_connection,
             execute_workflow,
             cancel_workflow,
             list_workflow_runs,

@@ -1,4 +1,5 @@
 use crate::{
+    agent::{self, ModelConnectionConfig, ModelConnectionError},
     history,
     locale::Locale,
     plugins,
@@ -28,6 +29,7 @@ use tokio_util::sync::CancellationToken;
 #[derive(Clone)]
 struct Requests {
     model: Arc<Mutex<Vec<Value>>>,
+    authorization: Arc<Mutex<Vec<Option<String>>>>,
     tools: Arc<Mutex<Vec<(String, Value)>>>,
     arrived: Arc<Notify>,
     release: Arc<Semaphore>,
@@ -38,6 +40,7 @@ impl Default for Requests {
     fn default() -> Self {
         Self {
             model: Default::default(),
+            authorization: Default::default(),
             tools: Default::default(),
             arrived: Default::default(),
             release: Arc::new(Semaphore::new(0)),
@@ -92,13 +95,44 @@ impl Drop for MockServices {
     }
 }
 
-async fn mock_model(State(requests): State<Requests>, Json(request): Json<Value>) -> Response {
+async fn mock_model(
+    headers: axum::http::HeaderMap,
+    State(requests): State<Requests>,
+    Json(request): Json<Value>,
+) -> Response {
+    requests.authorization.lock().unwrap().push(
+        headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned),
+    );
     requests.model.lock().unwrap().push(request.clone());
     requests.arrived.notify_one();
+    let model_id = request["model"].as_str().unwrap_or_default();
+    match model_id {
+        "connection-unauthorized" => {
+            return (StatusCode::UNAUTHORIZED, "local-test-key").into_response();
+        }
+        "connection-forbidden" => return StatusCode::FORBIDDEN.into_response(),
+        "connection-not-found" => return StatusCode::NOT_FOUND.into_response(),
+        "connection-quota" => return StatusCode::TOO_MANY_REQUESTS.into_response(),
+        "connection-server-error" => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        "connection-bad-request" => return StatusCode::BAD_REQUEST.into_response(),
+        "connection-other-error" => return StatusCode::CONFLICT.into_response(),
+        "connection-invalid-response" => {
+            return Json(json!({ "unexpected": true })).into_response();
+        }
+        "connection-empty-response" => {
+            return Json(json!({ "choices": [{ "message": { "content": "  " } }] }))
+                .into_response();
+        }
+        _ => {}
+    }
     let messages = request["messages"].as_array().unwrap();
     let last = messages.last().unwrap();
-    let message = match request["model"].as_str() {
-        Some("review") if last["role"] == "user" => {
+    let message = match model_id {
+        "connection-success" => json!({ "role": "assistant", "content": "OK" }),
+        "review" if last["role"] == "user" => {
             let tools = request["tools"].as_array().unwrap();
             let invalid_batch = last["content"] == "invalid-batch";
             let calls = tools
@@ -122,10 +156,10 @@ async fn mock_model(State(requests): State<Requests>, Json(request): Json<Value>
                 .collect::<Vec<_>>();
             json!({ "role": "assistant", "content": null, "tool_calls": calls })
         }
-        Some("review") => json!({ "role": "assistant", "content": "代码审查意见" }),
-        Some("revise") => json!({ "role": "assistant", "content": "重构建议" }),
-        Some("echo") => json!({ "role": "assistant", "content": last["content"] }),
-        Some("notes-actions") => {
+        "review" => json!({ "role": "assistant", "content": "代码审查意见" }),
+        "revise" => json!({ "role": "assistant", "content": "重构建议" }),
+        "echo" => json!({ "role": "assistant", "content": last["content"] }),
+        "notes-actions" => {
             let has_actions = last["content"].as_str().unwrap().contains("小林");
             let actions = if has_actions {
                 json!([{ "task": "发出邀请", "owner": "小林", "due": "周一" }])
@@ -137,13 +171,13 @@ async fn mock_model(State(requests): State<Requests>, Json(request): Json<Value>
                 "content": json!({ "has_action_items": has_actions, "action_items": actions }).to_string()
             })
         }
-        Some("hold") => {
+        "hold" => {
             requests.release.acquire().await.unwrap().forget();
             json!({ "role": "assistant", "content": "慢分支结果" })
         }
-        Some("quick") => json!({ "role": "assistant", "content": "快分支结果" }),
-        Some("merge") => json!({ "role": "assistant", "content": "汇总结果" }),
-        Some("fail") => {
+        "quick" => json!({ "role": "assistant", "content": "快分支结果" }),
+        "merge" => json!({ "role": "assistant", "content": "汇总结果" }),
+        "fail" => {
             requests.release_failure.notified().await;
             return (
                 StatusCode::BAD_REQUEST,
@@ -198,6 +232,110 @@ async fn mock_mcp(
         _ => return StatusCode::BAD_REQUEST.into_response(),
     };
     Json(json!({ "jsonrpc": "2.0", "id": id, "result": result })).into_response()
+}
+
+#[tokio::test]
+async fn model_connection_checks_chat_completions_and_reports_actionable_errors() {
+    let services = MockServices::start().await;
+    let base_url = format!(" {}/v1/?tenant=local ", services.url);
+    let request_timeout = Duration::from_secs(5);
+
+    let mut config = ModelConnectionConfig {
+        model_id: "connection-success".into(),
+        api_key: " local-test-key ".into(),
+        base_url: Some(base_url.clone()),
+    };
+    agent::test_model_connection(&config, request_timeout)
+        .await
+        .unwrap();
+    config.api_key.clear();
+    agent::test_model_connection(&config, request_timeout)
+        .await
+        .unwrap();
+    config.base_url = Some(format!(
+        "{}/v1#local",
+        services.url.replacen("://", "://local:dev@", 1)
+    ));
+    agent::test_model_connection(&config, request_timeout)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        services.requests.model.lock().unwrap()[0],
+        json!({
+            "model": "connection-success",
+            "messages": [{"role": "user", "content": "Reply with the single word OK."}],
+        }),
+    );
+    assert_eq!(
+        *services.requests.authorization.lock().unwrap(),
+        vec![
+            Some("Bearer local-test-key".into()),
+            None,
+            Some("Basic bG9jYWw6ZGV2".into())
+        ]
+    );
+
+    config.base_url = Some(base_url);
+    config.api_key = "local-test-key".into();
+    let errors = [
+        (
+            "connection-unauthorized",
+            ModelConnectionError::Unauthorized,
+        ),
+        ("connection-forbidden", ModelConnectionError::Forbidden),
+        ("connection-not-found", ModelConnectionError::NotFound),
+        ("connection-quota", ModelConnectionError::RateLimited),
+        ("connection-bad-request", ModelConnectionError::BadRequest),
+        ("connection-server-error", ModelConnectionError::ServerError),
+        ("connection-other-error", ModelConnectionError::Http(409)),
+        (
+            "connection-invalid-response",
+            ModelConnectionError::InvalidResponse,
+        ),
+        (
+            "connection-empty-response",
+            ModelConnectionError::EmptyResponse,
+        ),
+    ];
+    for (model_id, expected) in errors {
+        config.model_id = model_id.into();
+        assert_eq!(
+            agent::test_model_connection(&config, request_timeout).await,
+            Err(expected)
+        );
+    }
+    assert_eq!(
+        serde_json::to_value(ModelConnectionError::Http(409)).unwrap(),
+        json!({ "kind": "http", "status": 409 })
+    );
+    assert_eq!(
+        serde_json::to_value(ModelConnectionError::Unauthorized).unwrap(),
+        json!({ "kind": "unauthorized" })
+    );
+
+    config.model_id = "  ".into();
+    assert_eq!(
+        agent::test_model_connection(&config, request_timeout).await,
+        Err(ModelConnectionError::MissingModel)
+    );
+    config.model_id = "connection-success".into();
+    config.api_key = "local\ntest".into();
+    assert_eq!(
+        agent::test_model_connection(&config, request_timeout).await,
+        Err(ModelConnectionError::InvalidApiKey)
+    );
+    config.api_key.clear();
+    config.model_id = "hold".into();
+    assert_eq!(
+        agent::test_model_connection(&config, Duration::from_millis(100)).await,
+        Err(ModelConnectionError::Timeout)
+    );
+    config.base_url = Some("ftp://example.test/v1".into());
+    assert_eq!(
+        agent::test_model_connection(&config, request_timeout).await,
+        Err(ModelConnectionError::InvalidBaseUrl)
+    );
 }
 
 fn test_plugins(directory: &Path, url: &str) {

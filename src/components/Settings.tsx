@@ -1,9 +1,11 @@
-import { useState } from 'react';
-import { X, Plus, Trash2, Save, AlertCircle, Settings as SettingsIcon } from 'lucide-react';
-import { useMessages } from '../lib/i18n';
+import { useRef, useState } from 'react';
+import { AlertCircle, CheckCircle2, LoaderCircle, Plus, Save, Settings as SettingsIcon, Trash2, X } from 'lucide-react';
+import { asError, errorText, useMessages } from '../lib/i18n';
+import { testModelConnection } from '../lib/api';
 import { useSystemStore } from '../stores/useSystemStore';
 import { LanguageSelect } from './LanguageSelect';
 import { PluginSettings } from './PluginSettings';
+import thirdPartyNotices from '../../THIRD_PARTY_NOTICES.txt?raw';
 import type { PluginSummary, ProviderConfig } from '../types';
 
 interface SettingsProps {
@@ -14,12 +16,24 @@ interface SettingsProps {
   onRefreshPlugins: () => Promise<void>;
 }
 
+type ConnectionTest = { modelId: string } & (
+  { status: 'pending' | 'passed' } | { status: 'failed'; error: Error }
+);
+
 export function Settings({ isOpen, onClose, plugins, pluginError, onRefreshPlugins }: SettingsProps) {
-  const { common, settings: text } = useMessages();
+  const messages = useMessages();
+  const { common, settings: text } = messages;
   const { config, addProvider, updateProvider, removeProvider } = useSystemStore();
-  const [section, setSection] = useState<'providers' | 'plugins'>('providers');
+  const [section, setSection] = useState<'providers' | 'plugins' | 'about'>('providers');
   const [editingProvider, setEditingProvider] = useState<Partial<ProviderConfig> | null>(null);
   const [isAddingNew, setIsAddingNew] = useState(false);
+  const [connectionTest, setConnectionTest] = useState<ConnectionTest | null>(null);
+  const testRequestId = useRef(0);
+
+  const invalidateTest = () => {
+    testRequestId.current += 1;
+    setConnectionTest(null);
+  };
 
   if (!isOpen) return null;
 
@@ -29,6 +43,7 @@ export function Settings({ isOpen, onClose, plugins, pluginError, onRefreshPlugi
       return;
     }
 
+    invalidateTest();
     if (isAddingNew) {
       const newProvider: ProviderConfig = {
         id: `provider-${Date.now()}`,
@@ -47,6 +62,7 @@ export function Settings({ isOpen, onClose, plugins, pluginError, onRefreshPlugi
   };
 
   const handleAddNew = () => {
+    invalidateTest();
     setIsAddingNew(true);
     setEditingProvider({
       name: '',
@@ -57,6 +73,7 @@ export function Settings({ isOpen, onClose, plugins, pluginError, onRefreshPlugi
   };
 
   const handleEditProvider = (provider: ProviderConfig) => {
+    invalidateTest();
     setIsAddingNew(false);
     setEditingProvider({ ...provider });
   };
@@ -71,6 +88,7 @@ export function Settings({ isOpen, onClose, plugins, pluginError, onRefreshPlugi
     }
     const modelName = prompt(text.displayName, modelId)?.trim();
     if (modelId && modelName) {
+      invalidateTest();
       setEditingProvider({
         ...editingProvider,
         models: [...(editingProvider.models || []), { id: modelId, name: modelName }],
@@ -80,11 +98,34 @@ export function Settings({ isOpen, onClose, plugins, pluginError, onRefreshPlugi
 
   const handleRemoveModel = (modelId: string) => {
     if (!editingProvider) return;
+    invalidateTest();
     setEditingProvider({
       ...editingProvider,
       models: (editingProvider.models || []).filter((m) => m.id !== modelId),
     });
   };
+
+  const handleTestModel = async (modelId: string) => {
+    if (!editingProvider || connectionTest?.status === 'pending') return;
+    const requestId = ++testRequestId.current;
+    setConnectionTest({ modelId, status: 'pending' });
+    try {
+      await testModelConnection({
+        modelId,
+        apiKey: editingProvider.apiKey?.trim() ?? '',
+        baseUrl: editingProvider.baseURL?.trim() || undefined,
+      });
+      if (requestId === testRequestId.current) {
+        setConnectionTest({ modelId, status: 'passed' });
+      }
+    } catch (problem) {
+      if (requestId === testRequestId.current) {
+        setConnectionTest({ modelId, status: 'failed', error: asError(problem) });
+      }
+    }
+  };
+
+  const sections = { providers: text.providers, plugins: common.plugins, about: text.about };
 
   return (
     <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
@@ -94,14 +135,21 @@ export function Settings({ isOpen, onClose, plugins, pluginError, onRefreshPlugi
           <h2 id="settings-title" className="text-xl font-semibold text-gray-800">{common.settings}</h2>
           <div className="flex items-center gap-3">
             <LanguageSelect />
-            <button onClick={onClose} aria-label={common.closeSettings} className="text-gray-500 hover:text-gray-700">
+            <button
+              onClick={() => {
+                invalidateTest();
+                onClose();
+              }}
+              aria-label={common.closeSettings}
+              className="text-gray-500 hover:text-gray-700"
+            >
               <X className="w-5 h-5" />
             </button>
           </div>
         </div>
 
         <nav aria-label={text.categories} className="flex gap-4 border-b border-gray-200 px-6">
-          {(['providers', 'plugins'] as const).map((item) => (
+          {(['providers', 'plugins', 'about'] as const).map((item) => (
             <button
               key={item}
               type="button"
@@ -110,12 +158,22 @@ export function Settings({ isOpen, onClose, plugins, pluginError, onRefreshPlugi
               className={'border-b-2 px-1 py-3 text-sm font-medium ' +
                 (section === item ? 'border-blue-600 text-blue-700' : 'border-transparent text-gray-600 hover:text-gray-900')}
             >
-              {item === 'providers' ? text.providers : common.plugins}
+              {sections[item]}
             </button>
           ))}
         </nav>
         {section === 'plugins' && (
           <PluginSettings plugins={plugins} listError={pluginError} onRefresh={onRefreshPlugins} />
+        )}
+        {section === 'about' && (
+          <section aria-labelledby="third-party-title" className="min-h-0 flex-1 overflow-y-auto p-6">
+            <h3 id="third-party-title" className="font-medium text-gray-900">{text.thirdParty}</h3>
+            <p className="mt-2 text-sm text-gray-600">{text.reactFlowCredit}</p>
+            <details className="mt-4 rounded-lg border border-gray-200 p-3 text-sm text-gray-700">
+              <summary className="cursor-pointer font-medium">{text.thirdPartyLicense}</summary>
+              <pre className="mt-3 whitespace-pre-wrap break-words text-xs">{thirdPartyNotices}</pre>
+            </details>
+          </section>
         )}
         <div className={section === 'providers' ? 'flex min-h-0 flex-1' : 'hidden'}>
           {/* Provider List */}
@@ -141,20 +199,22 @@ export function Settings({ isOpen, onClose, plugins, pluginError, onRefreshPlugi
 
             <div className="space-y-2">
               {config.providers.map((provider) => (
-                <div
+                <button
                   key={provider.id}
+                  type="button"
+                  aria-pressed={editingProvider?.id === provider.id}
                   onClick={() => handleEditProvider(provider)}
-                  className={`p-3 rounded-lg border cursor-pointer transition-colors ${
+                  className={`w-full rounded-lg border p-3 text-left transition-colors ${
                     editingProvider?.id === provider.id
                       ? 'border-blue-500 bg-blue-50'
                       : 'border-gray-200 hover:border-gray-300'
                   }`}
                 >
-                  <div className="font-medium text-sm">{provider.name}</div>
-                  <div className="text-xs text-gray-500 mt-1">
+                  <span className="block break-words text-sm font-medium">{provider.name}</span>
+                  <span className="mt-1 block text-xs text-gray-500">
                     {text.modelCount(provider.models.length)}
-                  </div>
-                </div>
+                  </span>
+                </button>
               ))}
             </div>
           </div>
@@ -187,9 +247,10 @@ export function Settings({ isOpen, onClose, plugins, pluginError, onRefreshPlugi
                     id="provider-key"
                     type="password"
                     value={editingProvider.apiKey || ''}
-                    onChange={(e) =>
-                      setEditingProvider({ ...editingProvider, apiKey: e.target.value })
-                    }
+                    onChange={(e) => {
+                      invalidateTest();
+                      setEditingProvider({ ...editingProvider, apiKey: e.target.value });
+                    }}
                     placeholder="sk-..."
                     className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
                   />
@@ -203,9 +264,10 @@ export function Settings({ isOpen, onClose, plugins, pluginError, onRefreshPlugi
                     id="provider-url"
                     type="text"
                     value={editingProvider.baseURL || ''}
-                    onChange={(e) =>
-                      setEditingProvider({ ...editingProvider, baseURL: e.target.value })
-                    }
+                    onChange={(e) => {
+                      invalidateTest();
+                      setEditingProvider({ ...editingProvider, baseURL: e.target.value });
+                    }}
                     placeholder="https://api.openai.com/v1"
                     className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
                   />
@@ -233,19 +295,52 @@ export function Settings({ isOpen, onClose, plugins, pluginError, onRefreshPlugi
                     {(editingProvider.models || []).map((model) => (
                       <div
                         key={model.id}
-                        className="flex items-center justify-between p-2 bg-gray-50 rounded border border-gray-200"
+                        className="rounded border border-gray-200 bg-gray-50 p-2"
                       >
-                        <div>
-                          <div className="text-sm font-medium">{model.name}</div>
-                          <div className="text-xs text-gray-500">{model.id}</div>
+                        <div className="flex items-center justify-between gap-3">
+                          <div className="min-w-0 break-words">
+                            <div className="text-sm font-medium">{model.name}</div>
+                            <div className="text-xs text-gray-500">{model.id}</div>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-2">
+                            <button
+                              type="button"
+                              aria-label={text.testModelConnection(model.name)}
+                              disabled={connectionTest?.status === 'pending'}
+                              onClick={() => void handleTestModel(model.id)}
+                              className="rounded border border-blue-200 px-2 py-1 text-xs text-blue-700 hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-50"
+                            >
+                              {text.testConnection}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveModel(model.id)}
+                              aria-label={text.removeModel(model.name)}
+                              className="text-red-600 hover:text-red-700"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </div>
                         </div>
-                        <button
-                          onClick={() => handleRemoveModel(model.id)}
-                          aria-label={text.removeModel(model.name)}
-                          className="text-red-600 hover:text-red-700"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
+                        {connectionTest?.modelId === model.id && (
+                          <div className="mt-2 text-sm">
+                            {connectionTest.status === 'pending' && (
+                              <p role="status" className="flex items-center gap-1.5 text-blue-700">
+                                <LoaderCircle aria-hidden="true" className="h-4 w-4 animate-spin" />
+                                {text.testingConnection}
+                              </p>
+                            )}
+                            {connectionTest.status === 'passed' && (
+                              <p role="status" className="flex items-center gap-1.5 text-green-700">
+                                <CheckCircle2 aria-hidden="true" className="h-4 w-4 shrink-0" />
+                                {text.connectionSuccess}
+                              </p>
+                            )}
+                            {connectionTest.status === 'failed' && (
+                              <p role="alert" className="text-red-700">{errorText(connectionTest.error, messages)}</p>
+                            )}
+                          </div>
+                        )}
                       </div>
                     ))}
 
@@ -269,6 +364,7 @@ export function Settings({ isOpen, onClose, plugins, pluginError, onRefreshPlugi
 
                   <button
                     onClick={() => {
+                      invalidateTest();
                       setEditingProvider(null);
                       setIsAddingNew(false);
                     }}
@@ -281,6 +377,7 @@ export function Settings({ isOpen, onClose, plugins, pluginError, onRefreshPlugi
                     <button
                       onClick={() => {
                         if (confirm(text.confirmRemoveProvider)) {
+                          invalidateTest();
                           removeProvider(editingProvider.id!);
                           setEditingProvider(null);
                         }

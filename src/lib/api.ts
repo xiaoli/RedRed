@@ -36,6 +36,25 @@ export function executeAgent(data: AgentNodeData, userMessage: string) {
   return invoke<AgentResult>('execute_agent_node', { config: agentConfig(data), userMessage, locale: getLocale() });
 }
 
+export function testModelConnection(config: { modelId: string; apiKey: string; baseUrl?: string }) {
+  return invoke<void>('test_model_connection', { config }).catch((problem: unknown) => {
+    throw new LocalizedError(({ settings: { connectionErrors } }) => {
+      if (typeof problem !== 'object' || problem === null || !('kind' in problem)) {
+        return connectionErrors.unavailable;
+      }
+      const { kind } = problem;
+      if (kind === 'http' && 'status' in problem && typeof problem.status === 'number') {
+        return connectionErrors.http(problem.status);
+      }
+      if (typeof kind === 'string' && Object.prototype.hasOwnProperty.call(connectionErrors, kind)) {
+        const text = connectionErrors[kind as keyof typeof connectionErrors];
+        if (typeof text === 'string') return text;
+      }
+      return connectionErrors.unavailable;
+    });
+  });
+}
+
 export function executeWorkflow(
   runId: string,
   workflow: Workflow,

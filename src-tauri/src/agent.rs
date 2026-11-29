@@ -2,7 +2,7 @@ use crate::{
     locale::{message, Locale},
     plugins::{self, Plugin},
 };
-use reqwest::{redirect::Policy, Client};
+use reqwest::{redirect::Policy, Client, RequestBuilder, Url};
 use rmcp::{
     model::{CallToolRequestParams, JsonObject},
     service::RunningService,
@@ -19,16 +19,86 @@ use tokio::time::timeout;
 const TOOL_ROUNDS: usize = 8;
 const TOOL_LIMIT: usize = 32;
 const MCP_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const MODEL_CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ModelConnectionConfig {
+    pub(crate) model_id: String,
+    pub(crate) api_key: String,
+    pub(crate) base_url: Option<String>,
+}
+
+impl ModelConnectionConfig {
+    fn endpoint(&self) -> Result<Url, ModelConnectionError> {
+        let base_url = self
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .unwrap_or("https://api.openai.com/v1");
+        let mut url = Url::parse(base_url).map_err(|_| ModelConnectionError::InvalidBaseUrl)?;
+        if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
+            return Err(ModelConnectionError::InvalidBaseUrl);
+        }
+        let path = format!("{}/chat/completions", url.path().trim_end_matches('/'));
+        url.set_path(&path);
+        url.set_fragment(None);
+        Ok(url)
+    }
+
+    fn request(&self, client: &Client, endpoint: &Url, body: &Value) -> RequestBuilder {
+        let request = client.post(endpoint.clone()).json(body);
+        let key = self.api_key.trim();
+        if key.is_empty() {
+            request
+        } else {
+            request.bearer_auth(key)
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", content = "status", rename_all = "camelCase")]
+pub(crate) enum ModelConnectionError {
+    MissingModel,
+    InvalidBaseUrl,
+    InvalidApiKey,
+    Unauthorized,
+    Forbidden,
+    NotFound,
+    RateLimited,
+    BadRequest,
+    ServerError,
+    Timeout,
+    Network,
+    Http(u16),
+    InvalidResponse,
+    EmptyResponse,
+}
+
+impl From<reqwest::Error> for ModelConnectionError {
+    fn from(error: reqwest::Error) -> Self {
+        if error.is_timeout() {
+            Self::Timeout
+        } else if error.is_builder() {
+            Self::InvalidApiKey
+        } else if error.is_decode() {
+            Self::InvalidResponse
+        } else {
+            Self::Network
+        }
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentConfig {
-    model_id: String,
+    #[serde(flatten)]
+    model: ModelConnectionConfig,
     #[serde(default)]
     role: String,
     system_prompt: String,
-    api_key: String,
-    base_url: Option<String>,
     temperature: Option<f32>,
     reasoning_effort: Option<String>,
     output_schema: Option<Value>,
@@ -299,8 +369,8 @@ fn redact_connection_details(
     plugins: &[&Plugin],
     locale: Locale,
 ) -> String {
-    let mut values = vec![config.api_key.as_str()];
-    values.extend(config.base_url.as_deref());
+    let mut values = vec![config.model.api_key.trim()];
+    values.extend(config.model.base_url.as_deref().map(str::trim));
     for connection in plugins.iter().flat_map(|plugin| &plugin.connections) {
         values.push(&connection.url);
         values.extend(connection.headers.values().map(String::as_str));
@@ -314,6 +384,55 @@ fn redact_connection_details(
     error.chars().take(2000).collect()
 }
 
+pub(crate) async fn test_model_connection(
+    config: &ModelConnectionConfig,
+    request_timeout: Duration,
+) -> Result<(), ModelConnectionError> {
+    if config.model_id.trim().is_empty() {
+        return Err(ModelConnectionError::MissingModel);
+    }
+
+    let endpoint = config.endpoint()?;
+    let client = Client::builder()
+        .timeout(request_timeout)
+        .build()
+        .map_err(|_| ModelConnectionError::Network)?;
+    let body = json!({
+        "model": config.model_id,
+        "messages": [{
+            "role": "user",
+            "content": "Reply with the single word OK.",
+        }],
+    });
+    let response = config.request(&client, &endpoint, &body).send().await?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(match status.as_u16() {
+            400 => ModelConnectionError::BadRequest,
+            401 => ModelConnectionError::Unauthorized,
+            403 => ModelConnectionError::Forbidden,
+            404 => ModelConnectionError::NotFound,
+            429 => ModelConnectionError::RateLimited,
+            500..=599 => ModelConnectionError::ServerError,
+            code => ModelConnectionError::Http(code),
+        });
+    }
+
+    let completion: ChatCompletion = response.json().await?;
+    let replied = completion.choices.first().is_some_and(|choice| {
+        let message = &choice.message;
+        [message.content.as_deref(), message.refusal.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|text| !text.trim().is_empty())
+    });
+    if replied {
+        Ok(())
+    } else {
+        Err(ModelConnectionError::EmptyResponse)
+    }
+}
+
 async fn execute_inner(
     config: &AgentConfig,
     user_message: &str,
@@ -325,13 +444,12 @@ async fn execute_inner(
         .as_ref()
         .map(|schema| output_validator(schema, locale))
         .transpose()?;
-    let base_url = config
-        .base_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|url| !url.is_empty())
-        .unwrap_or("https://api.openai.com/v1");
-    let endpoint = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    let endpoint = config.model.endpoint().map_err(|_| {
+        locale.text(
+            "Enter a valid HTTP or HTTPS Base URL.",
+            "请输入有效的 HTTP 或 HTTPS 基础 URL。",
+        )
+    })?;
     let client = Client::builder()
         .timeout(Duration::from_secs(90))
         .build()
@@ -362,7 +480,7 @@ async fn execute_inner(
     }
 
     let registry = Tools::discover(plugins, locale).await?;
-    let mut body = json!({ "model": config.model_id });
+    let mut body = json!({ "model": config.model.model_id });
     if let Some(temperature) = config.temperature {
         body["temperature"] = json!(temperature);
     }
@@ -388,20 +506,19 @@ async fn execute_inner(
 
     for round in 0..=TOOL_ROUNDS {
         body["messages"] = json!(messages);
-        let outgoing = client.post(&endpoint).json(&body);
-        let outgoing = if config.api_key.is_empty() {
-            outgoing
-        } else {
-            outgoing.bearer_auth(&config.api_key)
-        };
-        let response = outgoing.send().await.map_err(|error| {
-            message!(
-                locale,
-                "Model request failed: {}",
-                "模型请求失败：{}",
-                error.without_url()
-            )
-        })?;
+        let response = config
+            .model
+            .request(&client, &endpoint, &body)
+            .send()
+            .await
+            .map_err(|error| {
+                message!(
+                    locale,
+                    "Model request failed: {}",
+                    "模型请求失败：{}",
+                    error.without_url()
+                )
+            })?;
         let status = response.status();
         if !status.is_success() {
             let details = response.text().await.unwrap_or_default();

@@ -194,6 +194,7 @@ export function FlowEditor({ workflow, readOnly, historyBlocked, onNodeSelect, r
           fitView
           fitViewOptions={fitViewOptions}
           minZoom={0.4}
+          proOptions={{ hideAttribution: true }}
         >
           <Background />
           <Controls showInteractive={!readOnly} />
