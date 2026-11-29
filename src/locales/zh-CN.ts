@@ -201,6 +201,7 @@ export const zhCN: typeof en = {
     testModelConnection: (model) => `测试与「${model}」的连接`,
     testingConnection: '正在测试…',
     connectionSuccess: '连接成功，模型已返回响应。',
+    saveAndTryExample: '保存并试跑示例',
     connectionErrors: {
       missingModel: '请先填写模型 ID，再测试连接。',
       invalidBaseUrl: '请输入有效的 HTTP 或 HTTPS 基础 URL。',

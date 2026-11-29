@@ -1,7 +1,8 @@
 import { useRef, useState } from 'react';
-import { AlertCircle, CheckCircle2, LoaderCircle, Plus, Save, Settings as SettingsIcon, Trash2, X } from 'lucide-react';
+import { AlertCircle, CheckCircle2, LoaderCircle, Play, Plus, Save, Settings as SettingsIcon, Trash2, X } from 'lucide-react';
 import { asError, errorText, useMessages } from '../lib/i18n';
 import { testModelConnection } from '../lib/api';
+import { createId } from '../lib/workflowFile';
 import { useSystemStore } from '../stores/useSystemStore';
 import { LanguageSelect } from './LanguageSelect';
 import { PluginSettings } from './PluginSettings';
@@ -11,6 +12,8 @@ import type { PluginSummary, ProviderConfig } from '../types';
 interface SettingsProps {
   isOpen: boolean;
   onClose: () => void;
+  canTryExample: boolean;
+  onTryExample: (modelId: string) => void;
   plugins: PluginSummary[] | null;
   pluginError: Error | null;
   onRefreshPlugins: () => Promise<void>;
@@ -20,13 +23,14 @@ type ConnectionTest = { modelId: string } & (
   { status: 'pending' | 'passed' } | { status: 'failed'; error: Error }
 );
 
-export function Settings({ isOpen, onClose, plugins, pluginError, onRefreshPlugins }: SettingsProps) {
+type ProviderDraft = Omit<ProviderConfig, 'id'> & { id?: string };
+
+export function Settings({ isOpen, onClose, canTryExample, onTryExample, plugins, pluginError, onRefreshPlugins }: SettingsProps) {
   const messages = useMessages();
   const { common, settings: text } = messages;
   const { config, addProvider, updateProvider, removeProvider } = useSystemStore();
   const [section, setSection] = useState<'providers' | 'plugins' | 'about'>('providers');
-  const [editingProvider, setEditingProvider] = useState<Partial<ProviderConfig> | null>(null);
-  const [isAddingNew, setIsAddingNew] = useState(false);
+  const [editingProvider, setEditingProvider] = useState<ProviderDraft | null>(null);
   const [connectionTest, setConnectionTest] = useState<ConnectionTest | null>(null);
   const testRequestId = useRef(0);
 
@@ -38,32 +42,35 @@ export function Settings({ isOpen, onClose, plugins, pluginError, onRefreshPlugi
   if (!isOpen) return null;
 
   const handleSaveProvider = () => {
-    if (!editingProvider?.name?.trim()) {
+    const name = editingProvider?.name.trim();
+    if (!editingProvider || !name) {
       alert(text.providerNameRequired);
       return;
     }
 
-    invalidateTest();
-    if (isAddingNew) {
-      const newProvider: ProviderConfig = {
-        id: `provider-${Date.now()}`,
-        name: editingProvider.name.trim(),
-        apiKey: editingProvider.apiKey?.trim() ?? '',
-        baseURL: editingProvider.baseURL || '',
-        models: editingProvider.models || [],
-      };
-      addProvider(newProvider);
-    } else if (editingProvider.id) {
-      updateProvider(editingProvider.id, editingProvider);
-    }
+    const provider: ProviderConfig = {
+      ...editingProvider,
+      id: editingProvider.id ?? createId('provider'),
+      name,
+      apiKey: editingProvider.apiKey.trim(),
+      baseURL: editingProvider.baseURL?.trim(),
+    };
+    if (editingProvider.id) updateProvider(editingProvider.id, provider);
+    else addProvider(provider);
 
+    invalidateTest();
     setEditingProvider(null);
-    setIsAddingNew(false);
+    return provider.id;
+  };
+
+  const handleTryExample = () => {
+    if (!canTryExample || connectionTest?.status !== 'passed') return;
+    const providerId = handleSaveProvider();
+    if (providerId) onTryExample(`${providerId}/${connectionTest.modelId}`);
   };
 
   const handleAddNew = () => {
     invalidateTest();
-    setIsAddingNew(true);
     setEditingProvider({
       name: '',
       apiKey: '',
@@ -74,7 +81,6 @@ export function Settings({ isOpen, onClose, plugins, pluginError, onRefreshPlugi
 
   const handleEditProvider = (provider: ProviderConfig) => {
     invalidateTest();
-    setIsAddingNew(false);
     setEditingProvider({ ...provider });
   };
 
@@ -82,16 +88,16 @@ export function Settings({ isOpen, onClose, plugins, pluginError, onRefreshPlugi
     if (!editingProvider) return;
     const modelId = prompt(text.modelId)?.trim();
     if (!modelId) return;
-    if (editingProvider.models?.some((model) => model.id === modelId)) {
+    if (editingProvider.models.some((model) => model.id === modelId)) {
       alert(text.modelDuplicate);
       return;
     }
     const modelName = prompt(text.displayName, modelId)?.trim();
-    if (modelId && modelName) {
+    if (modelName) {
       invalidateTest();
       setEditingProvider({
         ...editingProvider,
-        models: [...(editingProvider.models || []), { id: modelId, name: modelName }],
+        models: [...editingProvider.models, { id: modelId, name: modelName }],
       });
     }
   };
@@ -101,7 +107,7 @@ export function Settings({ isOpen, onClose, plugins, pluginError, onRefreshPlugi
     invalidateTest();
     setEditingProvider({
       ...editingProvider,
-      models: (editingProvider.models || []).filter((m) => m.id !== modelId),
+      models: editingProvider.models.filter((model) => model.id !== modelId),
     });
   };
 
@@ -112,7 +118,7 @@ export function Settings({ isOpen, onClose, plugins, pluginError, onRefreshPlugi
     try {
       await testModelConnection({
         modelId,
-        apiKey: editingProvider.apiKey?.trim() ?? '',
+        apiKey: editingProvider.apiKey.trim(),
         baseUrl: editingProvider.baseURL?.trim() || undefined,
       });
       if (requestId === testRequestId.current) {
@@ -230,7 +236,7 @@ export function Settings({ isOpen, onClose, plugins, pluginError, onRefreshPlugi
                   <input
                     id="provider-name"
                     type="text"
-                    value={editingProvider.name || ''}
+                    value={editingProvider.name}
                     onChange={(e) =>
                       setEditingProvider({ ...editingProvider, name: e.target.value })
                     }
@@ -246,7 +252,7 @@ export function Settings({ isOpen, onClose, plugins, pluginError, onRefreshPlugi
                   <input
                     id="provider-key"
                     type="password"
-                    value={editingProvider.apiKey || ''}
+                    value={editingProvider.apiKey}
                     onChange={(e) => {
                       invalidateTest();
                       setEditingProvider({ ...editingProvider, apiKey: e.target.value });
@@ -292,7 +298,7 @@ export function Settings({ isOpen, onClose, plugins, pluginError, onRefreshPlugi
                   </div>
 
                   <div className="space-y-2">
-                    {(editingProvider.models || []).map((model) => (
+                    {editingProvider.models.map((model) => (
                       <div
                         key={model.id}
                         className="rounded border border-gray-200 bg-gray-50 p-2"
@@ -331,10 +337,21 @@ export function Settings({ isOpen, onClose, plugins, pluginError, onRefreshPlugi
                               </p>
                             )}
                             {connectionTest.status === 'passed' && (
-                              <p role="status" className="flex items-center gap-1.5 text-green-700">
-                                <CheckCircle2 aria-hidden="true" className="h-4 w-4 shrink-0" />
-                                {text.connectionSuccess}
-                              </p>
+                              <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+                                <p role="status" className="flex min-w-0 items-center gap-1.5 text-green-700">
+                                  <CheckCircle2 aria-hidden="true" className="h-4 w-4 shrink-0" />
+                                  {text.connectionSuccess}
+                                </p>
+                                <button
+                                  type="button"
+                                  disabled={!canTryExample}
+                                  onClick={handleTryExample}
+                                  className="inline-flex items-center gap-1.5 rounded border border-blue-200 bg-white px-2 py-1 text-left text-xs font-medium text-blue-700 hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-50"
+                                >
+                                  <Play aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
+                                  {text.saveAndTryExample}
+                                </button>
+                              </div>
                             )}
                             {connectionTest.status === 'failed' && (
                               <p role="alert" className="text-red-700">{errorText(connectionTest.error, messages)}</p>
@@ -344,7 +361,7 @@ export function Settings({ isOpen, onClose, plugins, pluginError, onRefreshPlugi
                       </div>
                     ))}
 
-                    {(!editingProvider.models || editingProvider.models.length === 0) && (
+                    {editingProvider.models.length === 0 && (
                       <div className="text-center py-4 text-gray-500 text-sm">
                         {text.noModels}
                       </div>
@@ -366,14 +383,13 @@ export function Settings({ isOpen, onClose, plugins, pluginError, onRefreshPlugi
                     onClick={() => {
                       invalidateTest();
                       setEditingProvider(null);
-                      setIsAddingNew(false);
                     }}
                     className="px-4 py-2 text-gray-700 border border-gray-300 rounded-lg hover:bg-gray-50"
                   >
                     {common.cancel}
                   </button>
 
-                  {!isAddingNew && editingProvider.id && (
+                  {editingProvider.id && (
                     <button
                       onClick={() => {
                         if (confirm(text.confirmRemoveProvider)) {

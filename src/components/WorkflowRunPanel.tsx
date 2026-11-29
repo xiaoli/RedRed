@@ -13,6 +13,8 @@ interface WorkflowRunPanelProps {
   visible: boolean;
   fileBusy: boolean;
   example?: {
+    modelId: string;
+    onModelChange: (modelId: string) => void;
     missingPlugin: boolean;
     installingPlugin: boolean;
     onSettings: () => void;
@@ -31,7 +33,6 @@ export function WorkflowRunPanel({ workflow, execution, onClose, visible, fileBu
     node.type === 'input' || (node.type === 'agent' && !hasUpstream.has(node.id))
   );
   const [draft, setDraft] = useState(() => new Map<string, string>());
-  const [modelId, setModelId] = useState('');
   const inputs = Object.fromEntries(fields.map((field) => [
     field.id, draft.get(field.id) ?? (field.type === 'input' ? field.data.defaultValue ?? '' : ''),
   ]));
@@ -43,7 +44,8 @@ export function WorkflowRunPanel({ workflow, execution, onClose, visible, fileBu
   }) : [];
   const defaultModelIds = [...new Set(workflow.nodes.flatMap((node) => node.type === 'agent' ? [node.data.modelId] : []))];
   const defaultModelReady = defaultModelIds.every((id) => models.some((model) => model.id === id));
-  const modelOverride = models.find((model) => model.id === modelId)?.id;
+  const defaultModelId = defaultModelReady && defaultModelIds.length === 1 ? defaultModelIds[0] : '';
+  const modelOverride = models.find((model) => model.id === example?.modelId)?.id;
   const modelReady = !example || defaultModelReady || !!modelOverride;
 
   function runWorkflow() {
@@ -71,10 +73,17 @@ export function WorkflowRunPanel({ workflow, execution, onClose, visible, fileBu
         {example && !running && defaultModelIds.length > 0 && (
           <div className="space-y-1.5">
             <label htmlFor="example-model" className="block text-sm font-medium text-slate-700">{text.exampleModel}</label>
-            <select id="example-model" value={modelOverride ?? ''} onChange={(event) => setModelId(event.target.value)} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm">
-              <option value="">{defaultModelReady ? text.defaultModel(list.format(defaultModelIds)) : text.selectConfiguredModel}</option>
-              {models.filter(({ id }) => defaultModelIds.length !== 1 || id !== defaultModelIds[0]).map((model) => (
-                <option key={model.id} value={model.id}>{model.label}</option>
+            <select
+              id="example-model"
+              value={modelOverride ?? defaultModelId}
+              onChange={(event) => example.onModelChange(event.target.value)}
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+            >
+              {!defaultModelId && (
+                <option value="">{defaultModelReady ? text.defaultModel(list.format(defaultModelIds)) : text.selectConfiguredModel}</option>
+              )}
+              {models.map((model) => (
+                <option key={model.id} value={model.id}>{model.id === defaultModelId ? text.defaultModel(model.label) : model.label}</option>
               ))}
             </select>
             {!modelReady && <button type="button" onClick={example.onSettings} className="text-sm text-blue-700 hover:underline">{text.openModelSettings}</button>}

@@ -197,6 +197,7 @@ export const en = {
     testModelConnection: (model: string) => `Test connection to ${model}`,
     testingConnection: 'Testing…',
     connectionSuccess: 'Connected. The model returned a response.',
+    saveAndTryExample: 'Save and try example',
     connectionErrors: {
       missingModel: 'Enter a model ID before testing the connection.',
       invalidBaseUrl: 'Enter a valid HTTP or HTTPS Base URL.',

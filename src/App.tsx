@@ -12,6 +12,7 @@ import { WorkflowSidebar } from './components/WorkflowSidebar';
 import { useWorkflowRun } from './hooks/useWorkflowRun';
 import { exportWorkflow, importWorkflow, installCodeReviewExamplePlugin, listPlugins } from './lib/api';
 import { asError, errorText, useLocaleStore, useMessages, type Message } from './lib/i18n';
+import { defaultExampleId } from './lib/workflowExamples';
 import { createId } from './lib/workflowFile';
 import { getSelectedWorkflow, useWorkflowStore } from './stores/useWorkflowStore';
 import type { AgentNodeData, PluginSummary, WorkflowNode } from './types';
@@ -31,6 +32,7 @@ function App() {
   const [nodeType, setNodeType] = useState<WorkflowNode['type']>('agent');
   const [testAgent, setTestAgent] = useState<AgentNodeData | null>(null);
   const [showRunPanel, setShowRunPanel] = useState(false);
+  const [exampleModelId, setExampleModelId] = useState('');
   const [showRunHistory, setShowRunHistory] = useState(false);
   const [plugins, setPlugins] = useState<PluginSummary[] | null>(null);
   const [pluginError, setPluginError] = useState<Error | null>(null);
@@ -82,9 +84,18 @@ function App() {
     if (previous === next) return;
     setSelectedNodeId(null);
     setShowRunPanel(false);
+    setExampleModelId('');
     setTestAgent(null);
     setFileNotice(null);
     execution.reset();
+  }
+
+  function openMeetingExample(modelId: string) {
+    if (execution.isActive() || fileBusy || useWorkflowStore.getState().loading) return;
+    changeWorkflow(() => openWorkflow({ kind: 'example', id: defaultExampleId }));
+    setExampleModelId(modelId);
+    setShowRunPanel(true);
+    setShowSettings(false);
   }
 
   async function installExamplePlugin() {
@@ -356,6 +367,8 @@ function App() {
             visible={showRunPanel}
             fileBusy={fileBusy}
             example={isExample ? {
+              modelId: exampleModelId,
+              onModelChange: setExampleModelId,
               missingPlugin: !!missingExamplePlugin,
               installingPlugin: installingExamplePlugin,
               onSettings: () => setShowSettings(true),
@@ -368,6 +381,8 @@ function App() {
       <SettingsPanel
         isOpen={showSettings}
         onClose={() => setShowSettings(false)}
+        canTryExample={!loading && !running && !fileBusy}
+        onTryExample={openMeetingExample}
         plugins={plugins}
         pluginError={pluginError}
         onRefreshPlugins={refreshPlugins}
