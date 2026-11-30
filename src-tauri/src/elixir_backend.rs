@@ -5,10 +5,17 @@ use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::Value;
 use sha2::Sha256;
 use std::{
+    fs::{self, OpenOptions},
+    io,
     path::{Path, PathBuf},
-    sync::LazyLock,
-    time::Duration,
+    process::{Child, Command, Stdio},
+    sync::{LazyLock, Mutex},
+    thread,
+    time::{Duration, Instant},
 };
+
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 static CLIENT: LazyLock<Result<Client, reqwest::Error>> = LazyLock::new(|| {
     Client::builder()
@@ -23,6 +30,7 @@ static CLIENT: LazyLock<Result<Client, reqwest::Error>> = LazyLock::new(|| {
 pub(crate) struct Backend {
     port: u16,
     token: String,
+    pid: Option<u32>,
 }
 
 pub(crate) enum Error {
@@ -44,14 +52,14 @@ impl Error {
                     Some("running") => "Wait for the run to finish before deleting it.",
                     Some("unsupportedWorkflow" | "invalidWorkflow") => "The background service could not run this workflow. Check the node connections and that the service is up to date.",
                     Some("storage") => "The background service could not read or save the run.",
-                    _ => "Start the RedRed Elixir service and try again.",
+                    _ => "The RedRed backend is unavailable. Reopen RedRed and try again.",
                 },
                 match name {
                     Some("notFound") => "找不到运行记录。",
                     Some("running") => "运行结束后才能删除记录。",
                     Some("unsupportedWorkflow" | "invalidWorkflow") => "后台服务无法执行这个工作流。请检查节点连线，并确认后台服务版本已更新。",
                     Some("storage") => "后台服务无法读取或保存运行记录。",
-                    _ => "请启动 RedRed 的 Elixir 后台服务后重试。",
+                    _ => "RedRed 后台暂不可用。请重新打开 RedRed 后重试。",
                 },
             )
             .into()
@@ -62,14 +70,140 @@ pub(crate) fn is_run_id(id: &str) -> bool {
     id.starts_with("run-elixir-") && history::validate_id(id, Locale::En).is_ok()
 }
 
-impl Backend {
-    pub(crate) fn directory(app_data: &Path) -> PathBuf {
-        std::env::var_os("REDRED_BACKEND_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| app_data.join("elixir"))
+pub(crate) struct Service {
+    directory: PathBuf,
+    managed: Option<Managed>,
+}
+
+struct Managed {
+    child: Mutex<Option<Child>>,
+    startup_deadline: Instant,
+}
+
+impl Service {
+    pub(crate) fn start(app_data: &Path, launcher: Option<&Path>) -> Self {
+        let Some(launcher) = launcher else {
+            return Self {
+                directory: std::env::var_os("REDRED_BACKEND_DIR")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| app_data.join("elixir")),
+                managed: None,
+            };
+        };
+
+        let directory = app_data.join("elixir-desktop");
+        let child = match launch(launcher, &directory) {
+            Ok(child) => Some(child),
+            Err(error) => {
+                eprintln!("Could not start the RedRed backend: {error}");
+                None
+            }
+        };
+        Self {
+            directory,
+            managed: Some(Managed {
+                child: Mutex::new(child),
+                startup_deadline: Instant::now() + STARTUP_TIMEOUT,
+            }),
+        }
     }
 
-    pub(crate) fn discover(directory: &Path) -> Result<Option<Self>, Error> {
+    pub(crate) fn history_directory(&self) -> PathBuf {
+        self.directory.join("runs")
+    }
+
+    pub(crate) async fn discover(&self) -> Result<Option<Backend>, Error> {
+        let Some(managed) = &self.managed else {
+            return Backend::discover(&self.directory);
+        };
+        while let Some(pid) = managed.running_pid() {
+            if let Ok(Some(backend)) = Backend::discover(&self.directory) {
+                if backend.pid == Some(pid) {
+                    return Ok(Some(backend));
+                }
+            }
+            if Instant::now() >= managed.startup_deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        Ok(None)
+    }
+
+    pub(crate) async fn required(&self) -> Result<Backend, Error> {
+        self.discover().await?.ok_or(Error::Unavailable)
+    }
+
+    pub(crate) fn shutdown(&self) {
+        if let Some(managed) = &self.managed {
+            managed.shutdown();
+        }
+    }
+}
+
+impl Managed {
+    fn running_pid(&self) -> Option<u32> {
+        let mut child = self.child.lock().unwrap();
+        let process = child.as_mut()?;
+        match process.try_wait() {
+            Ok(None) => Some(process.id()),
+            Ok(Some(_)) => {
+                *child = None;
+                None
+            }
+            Err(_) => None,
+        }
+    }
+
+    fn shutdown(&self) {
+        let Some(mut child) = self.child.lock().unwrap().take() else {
+            return;
+        };
+        drop(child.stdin.take());
+
+        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+        while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        if !matches!(child.try_wait(), Ok(Some(_))) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn launch(launcher: &Path, directory: &Path) -> io::Result<Child> {
+    fs::create_dir_all(directory)?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let log = options.open(directory.join("backend.log"))?;
+    log.try_lock()?;
+    log.set_len(0)?;
+
+    // The child inherits the locked file as stderr. The lock stays held
+    // across a desktop crash until the backend observes EOF and exits.
+    Command::new(launcher)
+        .arg("start")
+        .current_dir(directory)
+        .env("REDRED_BACKEND_DIR", directory)
+        .env("REDRED_BACKEND_MANAGED", "1")
+        .env("REDRED_BACKEND_PORT", "0")
+        .env("RELEASE_DISTRIBUTION", "none")
+        .env("RELEASE_TMP", directory)
+        .env("ERL_CRASH_DUMP_SECONDS", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(log.try_clone()?))
+        .stderr(Stdio::from(log))
+        .spawn()
+}
+
+impl Backend {
+    fn discover(directory: &Path) -> Result<Option<Self>, Error> {
         match std::fs::read(directory.join("endpoint.json")) {
             Ok(contents) => {
                 let endpoint: Self =
@@ -88,10 +222,6 @@ impl Backend {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(_) => Err(Error::Unavailable),
         }
-    }
-
-    pub(crate) fn required(directory: &Path) -> Result<Self, Error> {
-        Self::discover(directory)?.ok_or(Error::Unavailable)
     }
 
     pub(crate) async fn request<T: DeserializeOwned>(

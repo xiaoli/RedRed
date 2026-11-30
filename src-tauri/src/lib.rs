@@ -11,7 +11,7 @@ mod workflow_library;
 #[cfg(test)]
 mod tests;
 
-use elixir_backend::Backend;
+use elixir_backend::Service as ElixirService;
 use locale::{message, Locale};
 use reqwest::Method;
 use serde::Serialize;
@@ -21,7 +21,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
-use tauri::{ipc::Channel, AppHandle, Manager, State};
+use tauri::{ipc::Channel, AppHandle, Manager, RunEvent, State};
 use tauri_plugin_dialog::DialogExt;
 use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
@@ -171,12 +171,11 @@ async fn execute_agent_node(
 
 #[tauri::command]
 async fn test_model_connection(
-    app: AppHandle,
+    backend: State<'_, ElixirService>,
     config: agent::ModelConnectionConfig,
 ) -> Result<(), Value> {
-    let directory = app_data_directory(&app).map_err(|_| json!({"kind": "unavailable"}))?;
     let unavailable = || json!({"kind": "backgroundUnavailable"});
-    match Backend::discover(&Backend::directory(&directory)).map_err(|_| unavailable())? {
+    match backend.discover().await.map_err(|_| unavailable())? {
         Some(backend) => backend
             .request::<Value>(Method::POST, "/v1/model-connection", Some(json!(config)))
             .await
@@ -193,7 +192,7 @@ async fn test_model_connection(
 
 #[tauri::command]
 async fn start_elixir_run(
-    app: AppHandle,
+    backend: State<'_, ElixirService>,
     run: workflow::RunIdentity,
     request: Value,
     locale: Locale,
@@ -204,8 +203,7 @@ async fn start_elixir_run(
     if !elixir_backend::is_run_id(&run.id) {
         return Err(locale.text("The run ID is invalid.", "运行 ID 无效").into());
     }
-    let directory = Backend::directory(&app_data_directory(&app)?);
-    let result = match Backend::required(&directory) {
+    let result = match backend.required().await {
         Ok(backend) => {
             backend
                 .request(
@@ -316,14 +314,16 @@ pub(crate) async fn execute_run(
 
 #[tauri::command]
 async fn cancel_workflow(
-    app: AppHandle,
+    backend: State<'_, ElixirService>,
     active: State<'_, ActiveWorkflow>,
     run_id: String,
     locale: Locale,
 ) -> Result<bool, String> {
     if elixir_backend::is_run_id(&run_id) {
-        let directory = Backend::directory(&app_data_directory(&app)?);
-        let backend = Backend::required(&directory).map_err(|error| error.message(locale))?;
+        let backend = backend
+            .required()
+            .await
+            .map_err(|error| error.message(locale))?;
         return backend
             .request(Method::POST, &format!("/v1/runs/{run_id}/cancel"), None)
             .await
@@ -336,21 +336,21 @@ async fn cancel_workflow(
 async fn list_workflow_runs(
     app: AppHandle,
     active: State<'_, ActiveWorkflow>,
+    backend: State<'_, ElixirService>,
 ) -> Result<history::RunHistory, String> {
     let directory = app_data_directory(&app)?;
-    let backend_directory = Backend::directory(&directory);
     let active_id = active.id();
     let mut history = tokio::task::spawn_blocking(move || {
         history::list(&directory.join("runs"), active_id.as_deref())
     })
     .await
     .map_err(|error| error.to_string())??;
-    let background = match Backend::discover(&backend_directory) {
+    let background = match backend.discover().await {
         Ok(Some(backend)) => backend
             .request::<history::RunHistory>(Method::GET, "/v1/runs", None)
             .await
             .ok(),
-        Ok(None) => history::list(&backend_directory.join("runs"), None).ok(),
+        Ok(None) => history::list(&backend.history_directory(), None).ok(),
         Err(_) => None,
     };
     if let Some(background) = background {
@@ -372,22 +372,24 @@ async fn list_workflow_runs(
 async fn get_workflow_run(
     app: AppHandle,
     active: State<'_, ActiveWorkflow>,
+    backend: State<'_, ElixirService>,
     run_id: String,
     locale: Locale,
 ) -> Result<workflow::WorkflowRun, String> {
     let dir = app_data_directory(&app)?;
     let mut directory = dir.join("runs");
     if elixir_backend::is_run_id(&run_id) {
-        let backend_directory = Backend::directory(&dir);
-        if let Some(backend) =
-            Backend::discover(&backend_directory).map_err(|error| error.message(locale))?
+        if let Some(backend) = backend
+            .discover()
+            .await
+            .map_err(|error| error.message(locale))?
         {
             return backend
                 .request(Method::GET, &format!("/v1/runs/{run_id}"), None)
                 .await
                 .map_err(|error| error.message(locale));
         }
-        directory = backend_directory.join("runs");
+        directory = backend.history_directory();
     }
     let active_id = active.id();
     tokio::task::spawn_blocking(move || {
@@ -401,12 +403,15 @@ async fn get_workflow_run(
 async fn delete_workflow_run(
     app: AppHandle,
     active: State<'_, ActiveWorkflow>,
+    backend: State<'_, ElixirService>,
     run_id: String,
     locale: Locale,
 ) -> Result<(), String> {
     if elixir_backend::is_run_id(&run_id) {
-        let directory = Backend::directory(&app_data_directory(&app)?);
-        let backend = Backend::required(&directory).map_err(|error| error.message(locale))?;
+        let backend = backend
+            .required()
+            .await
+            .map_err(|error| error.message(locale))?;
         return backend
             .request::<Value>(Method::DELETE, &format!("/v1/runs/{run_id}"), None)
             .await
@@ -754,6 +759,16 @@ pub fn run() {
         .manage(project_schedule::ProjectSchedules::default())
         .setup(|app| {
             let handle = app.handle().clone();
+            let launcher = app
+                .path()
+                .resource_dir()
+                .ok()
+                .map(|resources| resources.join("elixir/bin/redred"))
+                .filter(|launcher| launcher.is_file());
+            app.manage(ElixirService::start(
+                &app.path().app_data_dir()?,
+                launcher.as_deref(),
+            ));
             if let Err(error) = project_schedule::initialize(&handle) {
                 eprintln!("Could not initialize project schedules: {error}");
             }
@@ -787,6 +802,11 @@ pub fn run() {
             share_knowledge_document,
             delete_knowledge_document,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running RedRed");
+        .build(tauri::generate_context!())
+        .expect("error while building RedRed")
+        .run(|app, event| {
+            if matches!(event, RunEvent::Exit) {
+                app.state::<ElixirService>().shutdown();
+            }
+        });
 }

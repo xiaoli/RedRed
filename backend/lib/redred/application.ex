@@ -3,28 +3,56 @@ defmodule RedRed.Application do
 
   @impl true
   def start(_type, _args) do
-    directory = data_directory()
+    managed = System.get_env("REDRED_BACKEND_MANAGED") == "1"
+    directory = data_directory(managed)
     File.mkdir_p!(directory)
     File.chmod!(directory, 0o700)
 
     token = :crypto.strong_rand_bytes(32) |> Base.url_encode64(padding: false)
-    port = String.to_integer(System.get_env("REDRED_BACKEND_PORT", "17543"))
-    true = port in 1..65_535
+    default_port = if managed, do: "0", else: "17543"
+    port = String.to_integer(System.get_env("REDRED_BACKEND_PORT", default_port))
+    true = port in 1..65_535 or (managed and port == 0)
 
-    # Bind before opening the history directory so another local instance cannot write to it.
+    http =
+      Supervisor.child_spec(
+        {Bandit,
+         plug: {RedRed.Router, token},
+         ip: {127, 0, 0, 1},
+         port: port,
+         startup_log: false,
+         thousand_island_options: [shutdown_timeout: 500]},
+        id: :http
+      )
+
     children = [
-      {Bandit, plug: {RedRed.Router, token}, ip: {127, 0, 0, 1}, port: port, startup_log: false},
+      http,
       {Task.Supervisor, name: RedRed.RunTasks},
       {RedRed.Runs, Path.join(directory, "runs")}
     ]
 
-    case Supervisor.start_link(children, strategy: :one_for_all, name: RedRed.Supervisor) do
+    # A new listener may get a different port. Exit on failure so the published
+    # endpoint always describes the runtime that opened it.
+    max_restarts = if port == 0, do: 0, else: 3
+
+    case Supervisor.start_link(children, strategy: :one_for_all, max_restarts: max_restarts) do
       {:ok, supervisor} ->
+        {:http, server, _, _} = List.keyfind(Supervisor.which_children(supervisor), :http, 0)
+        {:ok, {_address, port}} = ThousandIsland.listener_info(server)
+
         :ok =
           RedRed.Runs.write_json(Path.join(directory, "endpoint.json"), %{
             port: port,
-            token: token
+            token: token,
+            pid: String.to_integer(System.pid())
           })
+
+        if managed do
+          # The desktop owns the only writer to this pipe, even if it crashes.
+          Task.start(fn ->
+            IO.binread(:stdio, 1)
+            System.stop(0)
+          end)
+        end
 
         {:ok, supervisor, {directory, token}}
 
@@ -45,9 +73,11 @@ defmodule RedRed.Application do
     :ok
   end
 
-  defp data_directory do
+  defp data_directory(managed) do
+    subdirectory = if managed, do: "elixir-desktop", else: "elixir"
+
     System.get_env("REDRED_BACKEND_DIR") ||
-      Path.join([user_data_directory(), "ai.redred.app", "elixir"])
+      Path.join([user_data_directory(), "ai.redred.app", subdirectory])
   end
 
   defp user_data_directory do

@@ -17,7 +17,9 @@ npm run tauri:dev
 
 ## 试跑 Elixir 后台
 
-安装 Elixir 1.18 或以上版本和配套的 Erlang/OTP。在仓库根目录打开两个终端，在第一个启动后台服务。
+macOS 安装包打开后会自动启动内置的 Elixir 后台。关闭主窗口或退出 RedRed 会停止执行中的工作流。重新打开后，已保存的结果仍可查看，未完成的运行显示为「已中断」。
+
+使用源码开发时，可以单独调试后台。安装 Elixir 1.18 或以上版本和配套的 Erlang/OTP。在仓库根目录打开两个终端，在第一个终端启动开发后台。
 
 ```sh
 cd backend
@@ -29,9 +31,9 @@ mix run --no-halt
 
 第二个终端运行 `npm run tauri:dev`。在「系统设置 → 模型提供商」配置兼容 Chat Completions 的模型并测试连接。后台服务运行时会处理连接测试。
 
-打开「Playground → 会议纪要整理」或「Playground → 文本摘要」，选好模型后开始运行。在 Agent 执行中退出 RedRed，保持后台服务运行。重新打开桌面应用，通过「运行历史」查看同一条运行的进度和结果，或取消仍在进行的运行。后台会把运行记录写入应用数据目录下的 `elixir/runs`。停止并重启后台后，未完成的运行会显示为「已中断」。
+打开「Playground → 会议纪要整理」或「Playground → 文本摘要」，选好模型后开始运行。通过「运行历史」查看进度和结果，或取消正在进行的运行。开发后台使用应用数据目录下的 `elixir`，安装包使用 `elixir-desktop`。用终端停止单独启动的开发后台。
 
-「会议纪要整理」在后台服务可用时由 Elixir 执行。后台服务未启动时，桌面应用会执行该示例，并提示保持应用开启。
+「会议纪要整理」优先由 Elixir 执行。开发后台未启动时，源码版可用桌面执行器试跑该示例。
 
 开发时可为后台单独设置 `REDRED_BACKEND_DIR`，两个终端应使用相同的值。服务默认监听本机的 17543 端口，若端口被占用，可在启动后台时指定 `REDRED_BACKEND_PORT`。
 
@@ -131,4 +133,10 @@ npm run build
 npm run tauri:build
 ```
 
-在 macOS 上可以用 `npm run tauri:build -- --bundles app --no-sign` 构建用于本机验证的未签名应用。
+macOS 的 `.app` 和 `.dmg` 内含 Elixir 和 Erlang/OTP。构建时需要 Elixir 1.18 或以上版本，以及与目标架构一致、可独立运行的 Erlang/OTP。可使用 macOS 15 及以上版本适用的 Erlang Ecosystem Foundation 预编译包，并在构建终端将它和 Elixir 加入 PATH。构建会检查运行时二进制的架构及系统库依赖。 [Erlang/OTP 预编译包](https://github.com/erlef/otp_builds)
+
+在 macOS 上可用下列命令生成本机验证用的应用和安装镜像。默认使用临时签名，供本机验证。
+
+```sh
+npm run tauri:build -- --bundles app,dmg
+```

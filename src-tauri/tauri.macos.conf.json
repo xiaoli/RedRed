@@ -1,0 +1,14 @@
+{
+  "build": {
+    "beforeBundleCommand": "bash scripts/build-macos-backend.sh"
+  },
+  "bundle": {
+    "macOS": {
+      "minimumSystemVersion": "15.0",
+      "signingIdentity": "-",
+      "files": {
+        "Resources/elixir": "../backend/_build/redred-macos"
+      }
+    }
+  }
+}

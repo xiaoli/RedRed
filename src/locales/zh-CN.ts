@@ -202,7 +202,6 @@ export const zhCN: typeof en = {
       open: '选择会议记录文件',
       selected: (name) => '已选择 ' + name,
       recipient: (provider) => '开始运行后，会议记录将发送给 ' + provider + '。',
-      desktopRun: '请保持 RedRed 开启，直到本次运行结束。',
       save: '保存纪要（.md）',
       saved: '会议纪要已保存。',
       openError: (details) => '无法打开会议记录。' + details,
@@ -283,7 +282,7 @@ export const zhCN: typeof en = {
     connectionSuccess: '连接成功，模型已返回响应。',
     saveAndTryExample: '保存并试跑示例',
     connectionErrors: {
-      backgroundUnavailable: '请启动 RedRed 的 Elixir 后台服务后重新测试连接。',
+      backgroundUnavailable: 'RedRed 后台暂不可用。请重新打开 RedRed 后重试。',
       missingModel: '请先填写模型 ID，再测试连接。',
       invalidBaseUrl: '请输入有效的 HTTP 或 HTTPS 基础 URL。',
       invalidApiKey: 'API 密钥包含无效字符。',
