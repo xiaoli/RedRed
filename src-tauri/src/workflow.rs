@@ -14,24 +14,28 @@ use tokio_util::sync::CancellationToken;
 
 const MAX_PARALLEL_NODES: usize = 4;
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct WorkflowRequest {
-    nodes: Vec<Node>,
-    edges: Vec<Edge>,
+    pub(crate) nodes: Vec<Node>,
+    pub(crate) edges: Vec<Edge>,
     #[serde(default)]
-    inputs: HashMap<String, String>,
+    pub(crate) inputs: HashMap<String, String>,
+    #[serde(default)]
+    pub(crate) handoffs: Vec<Edge>,
+    #[serde(default)]
+    pub(crate) priorities: HashMap<String, u8>,
 }
 
-#[derive(Deserialize)]
-struct Node {
+#[derive(Clone, Deserialize)]
+pub(crate) struct Node {
     id: String,
     #[serde(flatten)]
     kind: NodeKind,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "lowercase")]
-enum NodeKind {
+pub(crate) enum NodeKind {
     Agent {
         label: String,
         #[serde(flatten)]
@@ -71,9 +75,9 @@ impl Node {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Edge {
+pub(crate) struct Edge {
     source: String,
     target: String,
     source_handle: Option<String>,
@@ -176,6 +180,22 @@ pub struct RunSummary {
     pub status: RunStatus,
     pub started_at: u64,
     pub finished_at: Option<u64>,
+    #[serde(default)]
+    pub trigger: RunTrigger,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum RunTrigger {
+    #[default]
+    Manual,
+    Schedule {
+        scheduled_at: u64,
+    },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -187,7 +207,7 @@ pub struct WorkflowRun {
     pub error: Option<String>,
 }
 
-fn now() -> u64 {
+pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -195,7 +215,7 @@ fn now() -> u64 {
 }
 
 impl WorkflowRun {
-    pub fn new(identity: RunIdentity, request: &WorkflowRequest) -> Self {
+    pub(crate) fn new(identity: RunIdentity, request: Option<&WorkflowRequest>) -> Self {
         Self {
             summary: RunSummary {
                 id: identity.id,
@@ -204,10 +224,11 @@ impl WorkflowRun {
                 status: RunStatus::Running,
                 started_at: now(),
                 finished_at: None,
+                trigger: RunTrigger::Manual,
             },
             nodes: request
-                .nodes
                 .iter()
+                .flat_map(|request| &request.nodes)
                 .map(|node| NodeRun {
                     id: node.id.clone(),
                     label: node.label().to_owned(),
@@ -222,6 +243,11 @@ impl WorkflowRun {
                 .collect(),
             error: None,
         }
+    }
+
+    pub fn fail(&mut self, error: String) {
+        self.error = Some(error);
+        self.finish(RunStatus::Failed);
     }
 
     fn finish(&mut self, status: RunStatus) {
@@ -254,7 +280,8 @@ impl WorkflowRun {
     }
 }
 
-fn schedule(nodes: &[Node], edges: &[Edge], locale: Locale) -> Result<Schedule, String> {
+fn schedule(request: &WorkflowRequest, locale: Locale) -> Result<Schedule, String> {
+    let nodes = &request.nodes;
     if nodes.is_empty() {
         return Err(locale
             .text(
@@ -281,7 +308,12 @@ fn schedule(nodes: &[Node], edges: &[Edge], locale: Locale) -> Result<Schedule, 
         downstream: vec![Vec::new(); nodes.len()],
     };
     let mut seen = HashSet::new();
-    for edge in edges {
+    for (edge, handoff) in request
+        .edges
+        .iter()
+        .map(|edge| (edge, false))
+        .chain(request.handoffs.iter().map(|edge| (edge, true)))
+    {
         let source = *indices.get(edge.source.as_str()).ok_or_else(|| {
             message!(
                 locale,
@@ -298,6 +330,17 @@ fn schedule(nodes: &[Node], edges: &[Edge], locale: Locale) -> Result<Schedule, 
                 edge.target
             )
         })?;
+        if handoff
+            && (!matches!(nodes[source].kind, NodeKind::Output { .. })
+                || !matches!(nodes[target].kind, NodeKind::Input { .. })
+                || edge.source_handle.is_some()
+                || !schedule.upstream[target].is_empty())
+        {
+            return Err(locale.text(
+                "A workflow handoff must connect an output to an input with no other incoming connection.",
+                "工作流交接必须从输出接到尚无上游连线的输入。",
+            ).into());
+        }
         let branch = match (&nodes[source].kind, edge.source_handle.as_deref()) {
             (NodeKind::Condition { .. }, Some("true")) => Some(Branch::True),
             (NodeKind::Condition { .. }, Some("false")) => Some(Branch::False),
@@ -319,7 +362,7 @@ fn schedule(nodes: &[Node], edges: &[Edge], locale: Locale) -> Result<Schedule, 
                 nodes[target].label()
             ));
         }
-        if matches!(nodes[source].kind, NodeKind::Output { .. }) {
+        if !handoff && matches!(nodes[source].kind, NodeKind::Output { .. }) {
             return Err(message!(
                 locale,
                 "Output node “{}” cannot have outgoing connections.",
@@ -327,7 +370,7 @@ fn schedule(nodes: &[Node], edges: &[Edge], locale: Locale) -> Result<Schedule, 
                 nodes[source].label()
             ));
         }
-        if matches!(nodes[target].kind, NodeKind::Input { .. }) {
+        if !handoff && matches!(nodes[target].kind, NodeKind::Input { .. }) {
             return Err(message!(
                 locale,
                 "Input node “{}” cannot have incoming connections.",
@@ -386,6 +429,22 @@ fn schedule(nodes: &[Node], edges: &[Edge], locale: Locale) -> Result<Schedule, 
             .into());
     }
     Ok(schedule)
+}
+
+fn take_ready(ready: &mut VecDeque<usize>, priorities: &[u8]) -> Option<usize> {
+    if priorities.is_empty() {
+        return ready.pop_front();
+    }
+    let first = ready.front()?;
+    let mut best = 0;
+    let mut priority = priorities[*first];
+    for (index, node) in ready.iter().enumerate().skip(1) {
+        if priorities[*node] > priority {
+            best = index;
+            priority = priorities[*node];
+        }
+    }
+    ready.remove(best)
 }
 
 fn resolve_plugins(
@@ -495,7 +554,7 @@ async fn execute_node(
 }
 
 pub async fn execute(
-    request: WorkflowRequest,
+    request: &WorkflowRequest,
     directory: &Path,
     run: &mut WorkflowRun,
     cancellation: &CancellationToken,
@@ -507,14 +566,13 @@ pub async fn execute(
         return;
     }
 
-    let prepared = schedule(&request.nodes, &request.edges, locale).and_then(|schedule| {
-        resolve_plugins(&request, directory, locale).map(|plugins| (schedule, plugins))
+    let prepared = schedule(request, locale).and_then(|schedule| {
+        resolve_plugins(request, directory, locale).map(|plugins| (schedule, plugins))
     });
     let (schedule, installed) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => {
-            run.error = Some(error);
-            run.finish(RunStatus::Failed);
+            run.fail(error);
             return;
         }
     };
@@ -530,10 +588,25 @@ pub async fn execute(
         .filter_map(|(index, &count)| (count == 0).then_some(index))
         .collect::<VecDeque<_>>();
     let mut running = FuturesUnordered::new();
+    let priorities = if request.priorities.is_empty() {
+        Vec::new()
+    } else {
+        request
+            .nodes
+            .iter()
+            .map(|node| {
+                request
+                    .priorities
+                    .get(&node.id)
+                    .copied()
+                    .unwrap_or_default()
+            })
+            .collect()
+    };
 
     let status = loop {
         while running.len() < MAX_PARALLEL_NODES && !cancellation.is_cancelled() {
-            let Some(index) = ready.pop_front() else {
+            let Some(index) = take_ready(&mut ready, &priorities) else {
                 break;
             };
             let incoming = &schedule.upstream[index];

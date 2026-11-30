@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
+import { isTauri } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { Trash2, X } from 'lucide-react';
 import { deleteWorkflowRun, getWorkflowRun, listWorkflowRuns } from '../lib/api';
 import { asError, errorText, useLocaleStore, useMessages, type Locale } from '../lib/i18n';
@@ -35,6 +37,11 @@ function RunDetail({ id, liveRun }: { id: string; liveRun: WorkflowRun | null })
         <header>
           <h3 className="break-words font-semibold text-slate-900">{run.workflowName}</h3>
           <p className="mt-1 text-xs text-slate-600">{dateFormat.format(run.startedAt)}</p>
+          <p className="mt-1 text-xs text-slate-600">
+            {run.trigger?.type === 'schedule'
+              ? messages.history.scheduledFor(dateFormat.format(run.trigger.scheduledAt))
+              : messages.history.manualTrigger}
+          </p>
         </header>
         <WorkflowRunResults key={run.id} run={run} />
       </div>
@@ -56,11 +63,26 @@ export function WorkflowHistoryDialog({ liveRun, onClose }: { liveRun: WorkflowR
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [refreshKey, setRefreshKey] = useState(0);
 
   useEffect(() => {
     const element = dialog.current;
     element?.showModal();
     return () => element?.close();
+  }, []);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen('project-schedule-activity', () => setRefreshKey((value) => value + 1)).then((stop) => {
+      if (disposed) stop();
+      else unlisten = stop;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
   }, []);
 
   useEffect(() => {
@@ -75,7 +97,7 @@ export function WorkflowHistoryDialog({ liveRun, onClose }: { liveRun: WorkflowR
       (problem) => { if (current) setListError(asError(problem)); },
     );
     return () => { current = false; };
-  }, [deleting, liveRun?.id, liveRun?.status]);
+  }, [deleting, liveRun?.id, liveRun?.status, refreshKey]);
 
   const selected = history?.runs.find((run) => run.id === selectedId) ?? history?.runs[0];
   const id = selected?.id;
@@ -139,6 +161,9 @@ export function WorkflowHistoryDialog({ liveRun, onClose }: { liveRun: WorkflowR
                       ? 'border-blue-200 bg-white shadow-sm' : 'border-transparent hover:bg-slate-100')}
                   >
                     <span className="block break-words text-sm font-medium">{item.workflowName}</span>
+                    <span className="mt-1 block text-xs text-slate-600">
+                      {item.trigger?.type === 'schedule' ? text.scheduleTrigger : text.manualTrigger}
+                    </span>
                     <span className="mt-1.5 flex flex-wrap items-center justify-between gap-1.5">
                       <span className="text-xs text-slate-600">{dateFormat.format(item.startedAt)}</span>
                       <RunStatusBadge status={liveRun?.id === item.id ? liveRun.status : item.status} />

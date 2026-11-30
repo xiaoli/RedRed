@@ -2,6 +2,7 @@ import { useRef, useState } from 'react';
 import { cancelWorkflow, executeWorkflow } from '../lib/api';
 import { LocalizedError, asError, errorText } from '../lib/i18n';
 import { createId } from '../lib/workflowFile';
+import type { WorkflowRunOptions } from '../lib/workflowLinks';
 import type { Workflow, WorkflowRun } from '../types';
 
 export function useWorkflowRun() {
@@ -12,7 +13,7 @@ export function useWorkflowRun() {
   const [canCancel, setCanCancel] = useState(false);
   const [cancelling, setCancelling] = useState(false);
 
-  async function start(workflow: Workflow, inputs: Record<string, string>) {
+  async function start(workflow: Workflow, inputs: Record<string, string>, options?: WorkflowRunOptions) {
     if (activeId.current) return;
     const id = createId('run');
     activeId.current = id;
@@ -25,6 +26,7 @@ export function useWorkflowRun() {
       status: 'running',
       startedAt: Date.now(),
       finishedAt: null,
+      trigger: { type: 'manual' },
       nodes: workflow.nodes.map((node) => ({
         id: node.id,
         label: node.data.label,
@@ -47,7 +49,7 @@ export function useWorkflowRun() {
             ? { ...current, startedAt: update.startedAt }
             : { ...current, nodes: current.nodes.map((node) => node.id === update.node.id ? update.node : node) };
         });
-      });
+      }, options);
       setRun(result.run);
       setHistoryError(result.historyError);
     } catch (problem) {

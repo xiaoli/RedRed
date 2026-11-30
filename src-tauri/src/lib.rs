@@ -2,6 +2,7 @@ mod agent;
 mod history;
 mod locale;
 mod plugins;
+mod project_schedule;
 mod workflow;
 mod workflow_library;
 
@@ -12,11 +13,12 @@ use locale::Locale;
 use serde::Serialize;
 use std::{
     io::{ErrorKind, Write},
-    path::PathBuf,
-    sync::Mutex,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 use tauri::{ipc::Channel, AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
+use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
 fn app_data_directory(app: &AppHandle) -> Result<PathBuf, String> {
@@ -27,34 +29,32 @@ fn plugin_directory(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(app_data_directory(app)?.join("plugins"))
 }
 
-#[derive(Default)]
-struct ActiveWorkflow(Mutex<Option<ActiveRun>>);
+#[derive(Clone, Default)]
+pub(crate) struct ActiveWorkflow(Arc<Mutex<Option<ActiveRun>>>);
 
 struct ActiveRun {
     id: String,
     cancellation: CancellationToken,
 }
 
-struct RunGuard<'a> {
-    active: &'a ActiveWorkflow,
+pub(crate) struct RunGuard {
+    active: ActiveWorkflow,
     cancellation: CancellationToken,
 }
 
 impl ActiveWorkflow {
-    fn start(&self, id: &str, locale: Locale) -> Result<RunGuard<'_>, String> {
+    pub(crate) fn try_start(&self, id: &str) -> Option<RunGuard> {
         let mut active = self.0.lock().unwrap();
         if active.is_some() {
-            return Err(locale
-                .text("A workflow is already running.", "已有工作流正在运行")
-                .into());
+            return None;
         }
         let cancellation = CancellationToken::new();
         *active = Some(ActiveRun {
             id: id.to_owned(),
             cancellation: cancellation.clone(),
         });
-        Ok(RunGuard {
-            active: self,
+        Some(RunGuard {
+            active: self.clone(),
             cancellation,
         })
     }
@@ -73,7 +73,7 @@ impl ActiveWorkflow {
     }
 }
 
-impl Drop for RunGuard<'_> {
+impl Drop for RunGuard {
     fn drop(&mut self) {
         *self.active.0.lock().unwrap() = None;
     }
@@ -174,8 +174,40 @@ async fn execute_workflow(
 ) -> Result<WorkflowExecution, String> {
     history::validate_id(&run.id, locale)?;
     let directory = app_data_directory(&app)?;
-    let guard = active.start(&run.id, locale)?;
-    let mut run = workflow::WorkflowRun::new(run, &request);
+    let guard = active
+        .try_start(&run.id)
+        .ok_or_else(|| locale.text("A workflow is already running.", "已有工作流正在运行"))?;
+    execute_run(
+        &directory,
+        &guard,
+        workflow::WorkflowRun::new(run, Some(&request)),
+        Ok(&request),
+        locale,
+        |run, node| {
+            let update = match node {
+                Some(index) => WorkflowProgress::Node {
+                    run_id: run.summary.id.clone(),
+                    node: run.nodes[index].clone(),
+                },
+                None => WorkflowProgress::Started {
+                    run_id: run.summary.id.clone(),
+                    started_at: run.summary.started_at,
+                },
+            };
+            let _ = progress.send(update);
+        },
+    )
+    .await
+}
+
+pub(crate) async fn execute_run(
+    directory: &Path,
+    guard: &RunGuard,
+    mut run: workflow::WorkflowRun,
+    request: Result<&workflow::WorkflowRequest, &str>,
+    locale: Locale,
+    mut progress: impl FnMut(&workflow::WorkflowRun, Option<usize>),
+) -> Result<WorkflowExecution, String> {
     let history_directory = directory.join("runs");
     let mut has_checkpoint = match history::save(&history_directory, &run, false) {
         Ok(()) => true,
@@ -187,25 +219,25 @@ async fn execute_workflow(
         Err(_) => false,
     };
 
-    let _ = progress.send(WorkflowProgress::Started {
-        run_id: run.summary.id.clone(),
-        started_at: run.summary.started_at,
-    });
-    workflow::execute(
-        request,
-        &directory.join("plugins"),
-        &mut run,
-        &guard.cancellation,
-        locale,
-        |run, index| {
-            let _ = progress.send(WorkflowProgress::Node {
-                run_id: run.summary.id.clone(),
-                node: run.nodes[index].clone(),
-            });
-            has_checkpoint |= history::save(&history_directory, run, has_checkpoint).is_ok();
-        },
-    )
-    .await;
+    progress(&run, None);
+    match request {
+        Ok(request) => {
+            workflow::execute(
+                request,
+                &directory.join("plugins"),
+                &mut run,
+                &guard.cancellation,
+                locale,
+                |run, index| {
+                    has_checkpoint |=
+                        history::save(&history_directory, run, has_checkpoint).is_ok();
+                    progress(run, Some(index));
+                },
+            )
+            .await;
+        }
+        Err(error) => run.fail(error.to_owned()),
+    }
     let history_error = history::save(&history_directory, &run, has_checkpoint)
         .err()
         .map(|error| error.to_string());
@@ -325,18 +357,133 @@ async fn export_workflow(
         return Ok(false);
     };
     let path = file.into_path().map_err(|error| error.to_string())?;
-    let parent = path.parent().ok_or(locale.text(
-        "Could not determine the destination folder.",
-        "无法确定保存目录",
-    ))?;
-    let mut temporary =
-        tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
-    temporary
-        .write_all(workflow_json.as_bytes())
-        .map_err(|error| error.to_string())?;
-    temporary
-        .persist(path)
-        .map_err(|error| error.error.to_string())?;
+    write_export(path, workflow_json, locale).await?;
+    Ok(true)
+}
+
+async fn write_export(path: PathBuf, text: String, locale: Locale) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let parent = path.parent().ok_or(locale.text(
+            "Could not determine the destination folder.",
+            "无法确定保存目录",
+        ))?;
+        let mut temporary =
+            tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+        temporary
+            .write_all(text.as_bytes())
+            .map_err(|error| error.to_string())?;
+        temporary
+            .persist(path)
+            .map_err(|error| error.error.to_string())?;
+        Ok(())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[derive(Serialize)]
+struct MeetingNotes {
+    name: String,
+    content: String,
+}
+
+const MEETING_NOTES_MAX_BYTES: u64 = 1024 * 1024;
+
+async fn read_meeting_notes(path: PathBuf, locale: Locale) -> Result<MeetingNotes, String> {
+    let extension = path.extension().and_then(|extension| extension.to_str());
+    if !extension.is_some_and(|extension| {
+        extension.eq_ignore_ascii_case("txt") || extension.eq_ignore_ascii_case("md")
+    }) {
+        return Err(locale
+            .text("Choose a .txt or .md file.", "请选择 .txt 或 .md 文件。")
+            .into());
+    }
+    let read_error = locale.text("Could not read the selected file.", "无法读取所选文件。");
+    let metadata = tokio::fs::metadata(&path).await.map_err(|_| read_error)?;
+    if !metadata.is_file() {
+        return Err(read_error.into());
+    }
+    let too_large = locale.text(
+        "Choose a file no larger than 1 MiB.",
+        "请选择不超过 1 MiB 的文件。",
+    );
+    if metadata.len() > MEETING_NOTES_MAX_BYTES {
+        return Err(too_large.into());
+    }
+
+    let mut bytes = Vec::new();
+    tokio::fs::File::open(&path)
+        .await
+        .map_err(|_| read_error)?
+        .take(MEETING_NOTES_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|_| read_error)?;
+    if bytes.len() as u64 > MEETING_NOTES_MAX_BYTES {
+        return Err(too_large.into());
+    }
+    let content = String::from_utf8(bytes).map_err(|_| {
+        locale.text(
+            "Save the notes as UTF-8 text and try again.",
+            "请将会议记录另存为 UTF-8 文本后重试。",
+        )
+    })?;
+    let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
+    if content.trim().is_empty() {
+        return Err(locale
+            .text("The selected file is empty.", "所选文件没有文字内容。")
+            .into());
+    }
+
+    let name = path
+        .file_name()
+        .ok_or(read_error)?
+        .to_string_lossy()
+        .into_owned();
+    Ok(MeetingNotes {
+        name,
+        content: content.to_owned(),
+    })
+}
+
+#[tauri::command]
+async fn import_meeting_notes(
+    app: AppHandle,
+    title: String,
+    locale: Locale,
+) -> Result<Option<MeetingNotes>, String> {
+    let Some(file) = app
+        .dialog()
+        .file()
+        .set_title(title)
+        .add_filter("Text / Markdown", &["txt", "md"])
+        .blocking_pick_file()
+    else {
+        return Ok(None);
+    };
+    let path = file.into_path().map_err(|error| error.to_string())?;
+    read_meeting_notes(path, locale).await.map(Some)
+}
+
+#[tauri::command]
+async fn export_meeting_minutes(
+    app: AppHandle,
+    content: String,
+    title: String,
+    locale: Locale,
+) -> Result<bool, String> {
+    let Some(file) = app
+        .dialog()
+        .file()
+        .set_title(title)
+        .add_filter("Markdown", &["md"])
+        .set_file_name("meeting-minutes.md")
+        .blocking_save_file()
+    else {
+        return Ok(false);
+    };
+    let path = file.into_path().map_err(|error| error.to_string())?;
+    write_export(path, content, locale).await?;
     Ok(true)
 }
 
@@ -345,6 +492,15 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(ActiveWorkflow::default())
+        .manage(project_schedule::ProjectSchedules::default())
+        .setup(|app| {
+            let handle = app.handle().clone();
+            if let Err(error) = project_schedule::initialize(&handle) {
+                eprintln!("Could not initialize project schedules: {error}");
+            }
+            tauri::async_runtime::spawn(project_schedule::run_scheduler(handle));
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             list_plugins,
             install_plugin,
@@ -358,10 +514,13 @@ pub fn run() {
             list_workflow_runs,
             get_workflow_run,
             delete_workflow_run,
+            project_schedule::sync_project_schedules,
             load_workflow_library,
             save_workflow_library,
             import_workflow,
             export_workflow,
+            import_meeting_notes,
+            export_meeting_minutes,
         ])
         .run(tauri::generate_context!())
         .expect("error while running RedRed");

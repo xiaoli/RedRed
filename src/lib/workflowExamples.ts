@@ -26,7 +26,8 @@ const examples: Record<Locale, Workflow[]> = {
   'zh-CN': [notes, review],
 };
 
-export const defaultExampleId = notes.id;
+export const meetingExampleId = notes.id;
+export const defaultExampleId = meetingExampleId;
 
 export function getWorkflowExamples(locale: Locale) {
   return examples[locale];

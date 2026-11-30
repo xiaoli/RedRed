@@ -25,7 +25,7 @@ export const parallelNotesEn = {
     combine: {
       label: 'Compile minutes',
       role: 'Meeting minutes editor',
-      systemPrompt: 'Write concise meeting minutes in English from the upstream results. List decisions, action items, and topics to discuss. Include the action checklist when available. If upstream JSON has has_action_items set to false, write “None” for action items.',
+      systemPrompt: 'Write concise meeting minutes in English from the upstream results. Use Markdown headings and lists for decisions, action items, and topics to discuss. Include the action checklist when available. If upstream JSON has has_action_items set to false, write “None” for action items.',
     },
     summary: { label: 'Meeting minutes' },
   },

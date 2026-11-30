@@ -2,12 +2,14 @@ import { invoke, isTauri } from '@tauri-apps/api/core';
 import type { Workflow } from '../types';
 import { LocalizedError, getLocale } from './i18n';
 import { normalizeWorkflow } from './workflowFile';
+import { emptyWorkspace, normalizeWorkspace, type WorkspaceLayout, type WorkspaceSelection } from './workspaceLayout';
 
 export type WorkflowSelection = { kind: 'workflow' | 'example'; id: string };
 
 export interface WorkflowLibraryContents {
   workflows: Workflow[];
-  selection: WorkflowSelection | null;
+  selection: WorkspaceSelection | null;
+  workspace: WorkspaceLayout;
 }
 
 interface WorkflowLibrary extends WorkflowLibraryContents {
@@ -18,7 +20,7 @@ const key = 'redred-workflow-library';
 
 function readFromBrowser(): WorkflowLibrary {
   const contents = localStorage.getItem(key);
-  return contents ? JSON.parse(contents) : { revision: 0, workflows: [], selection: null };
+  return contents ? JSON.parse(contents) : { revision: 0, workflows: [], selection: null, workspace: emptyWorkspace };
 }
 
 export async function readWorkflowLibrary(): Promise<WorkflowLibrary> {
@@ -30,7 +32,11 @@ export async function readWorkflowLibrary(): Promise<WorkflowLibrary> {
   if (new Set(workflows.map((workflow) => workflow.id)).size !== workflows.length) {
     throw new LocalizedError(({ file }) => file.duplicateWorkflows);
   }
-  return { ...library, workflows };
+  return {
+    ...library,
+    workflows,
+    workspace: normalizeWorkspace(library.workspace, workflows),
+  };
 }
 
 export async function writeWorkflowLibrary(revision: number, contents: WorkflowLibraryContents): Promise<number> {

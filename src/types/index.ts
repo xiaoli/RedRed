@@ -183,6 +183,7 @@ export interface WorkflowRunSummary {
   status: RunStatus;
   startedAt: number;
   finishedAt: number | null;
+  trigger: { type: 'manual' } | { type: 'schedule'; scheduledAt: number };
 }
 
 export interface WorkflowRun extends WorkflowRunSummary {

@@ -22,6 +22,8 @@ rmcp = { version = "3.12", default-features = false, features = ["client", "reqw
 jsonschema = { version = "0.63", default-features = false }
 tempfile = "3"
 yaml_serde = "0.10"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+sha2 = "0.10"
 
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }

@@ -33,6 +33,10 @@ fn run_path(directory: &Path, id: &str, locale: Locale) -> Result<PathBuf, Strin
     Ok(directory.join(format!("{id}.json")))
 }
 
+pub fn exists(directory: &Path, id: &str) -> bool {
+    run_path(directory, id, Locale::En).is_ok_and(|path| path.is_file())
+}
+
 pub fn save(directory: &Path, run: &WorkflowRun, replace: bool) -> io::Result<()> {
     let path = run_path(directory, &run.summary.id, Locale::En)
         .map_err(|error| io::Error::new(ErrorKind::InvalidInput, error))?;

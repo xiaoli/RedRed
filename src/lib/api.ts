@@ -1,31 +1,64 @@
-import { Channel, invoke } from '@tauri-apps/api/core';
+import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { useSystemStore } from '../stores/useSystemStore';
 import type { AgentNodeData, AgentResult, PluginSummary, Workflow, WorkflowExecution, WorkflowProgress, WorkflowRun, WorkflowRunHistory } from '../types';
 import { LocalizedError, getLocale, getMessages } from './i18n';
-import { parseWorkflow, serializeWorkflow } from './workflowFile';
+import { createId, parseWorkflow, serializeWorkflow } from './workflowFile';
+import type { WorkflowRunOptions } from './workflowLinks';
 
-function agentConfig(data: AgentNodeData) {
+function agentConfig(data: AgentNodeData, allowUnavailableModel = false) {
   const modelInfo = useSystemStore.getState().getModelById(data.modelId);
-  if (!modelInfo) {
+  if (!modelInfo && !allowUnavailableModel) {
     throw new LocalizedError(({ node }) => data.modelId
       ? node.unknownModel(data.label, data.modelId)
       : node.missingModel(data.label));
   }
-  const { provider, model } = modelInfo;
+  const provider = modelInfo?.provider;
+  const model = modelInfo?.model;
   const reasoning = data.reasoningParams;
   return {
-    modelId: model.id,
+    modelId: model?.id ?? data.modelId,
     role: data.role,
     systemPrompt: data.systemPrompt,
     outputSchema: data.outputSchema,
     pluginIds: data.pluginIds ?? [],
-    apiKey: provider.apiKey.trim(),
-    baseUrl: provider.baseURL?.trim() || undefined,
+    apiKey: provider?.apiKey.trim() ?? '',
+    baseUrl: provider?.baseURL?.trim() || undefined,
     temperature: reasoning?.type === 'temperature' ? reasoning.value : reasoning ? undefined : data.temperature,
     reasoningEffort: reasoning?.type === 'openai-reasoning' || reasoning?.type === 'claude-effort'
       ? reasoning.effort
       : undefined,
   };
+}
+
+export function createWorkflowRunRequest(
+  workflow: Workflow,
+  inputs: Record<string, string>,
+  options?: WorkflowRunOptions,
+  allowUnavailableModel = false,
+) {
+  const nodes = workflow.nodes.map((node) => node.type === 'agent'
+    ? { id: node.id, type: node.type, data: { label: node.data.label, ...agentConfig(node.data, allowUnavailableModel) } }
+    : node);
+  return { nodes, edges: workflow.edges, inputs, ...options };
+}
+
+export interface ProjectSchedulePlan {
+  projectId: string;
+  projectName: string;
+  dailyAt: string;
+  request: ReturnType<typeof createWorkflowRunRequest>;
+}
+
+const scheduleSyncSession = createId('schedule-session');
+let scheduleSyncRevision = 0;
+
+export function syncProjectSchedules(schedules: ProjectSchedulePlan[]) {
+  if (!isTauri()) return Promise.resolve();
+  return invoke<void>('sync_project_schedules', {
+    schedules: schedules.map((schedule) => ({ ...schedule, locale: getLocale() })),
+    sessionId: scheduleSyncSession,
+    revision: ++scheduleSyncRevision,
+  });
 }
 
 export function validateAgentOutputSchema(schema: Record<string, unknown>) {
@@ -60,13 +93,11 @@ export function executeWorkflow(
   workflow: Workflow,
   inputs: Record<string, string>,
   onProgress: (progress: WorkflowProgress) => void,
+  options?: WorkflowRunOptions,
 ) {
-  const nodes = workflow.nodes.map((node) => node.type === 'agent'
-    ? { id: node.id, type: node.type, data: { label: node.data.label, ...agentConfig(node.data) } }
-    : node);
   return invoke<WorkflowExecution>('execute_workflow', {
     run: { id: runId, workflowId: workflow.id, workflowName: workflow.metadata.name },
-    request: { nodes, edges: workflow.edges, inputs },
+    request: createWorkflowRunRequest(workflow, inputs, options),
     locale: getLocale(),
     progress: new Channel(onProgress),
   });
@@ -117,5 +148,24 @@ export function exportWorkflow(workflow: Workflow) {
     workflowJson: serializeWorkflow(workflow),
     locale,
     title: getMessages(locale).workspace.exportTitle,
+  });
+}
+
+export async function importMeetingNotes() {
+  if (!isTauri()) throw new LocalizedError(({ run }) => run.meetingFiles.desktopRequired);
+  const locale = getLocale();
+  return invoke<{ name: string; content: string } | null>('import_meeting_notes', {
+    title: getMessages(locale).run.meetingFiles.open,
+    locale,
+  });
+}
+
+export async function exportMeetingMinutes(content: string) {
+  if (!isTauri()) throw new LocalizedError(({ run }) => run.meetingFiles.desktopRequired);
+  const locale = getLocale();
+  return invoke<boolean>('export_meeting_minutes', {
+    content,
+    title: getMessages(locale).run.meetingFiles.save,
+    locale,
   });
 }

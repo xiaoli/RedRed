@@ -1,32 +1,43 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Copy, Download, FolderOpen, History, PackagePlus, PanelLeft, Play, Plus, Settings, TestTube2, X } from 'lucide-react';
+import { ReactFlowProvider } from '@xyflow/react';
 import { AgentTester } from './components/AgentTester';
 import { FlowEditor } from './components/FlowEditor';
 import { LanguageSelect } from './components/LanguageSelect';
 import { NodePropertiesPanel } from './components/NodePropertiesPanel';
+import { ProjectSettings } from './components/ProjectSettings';
 import { Settings as SettingsPanel } from './components/Settings';
 import { WorkflowDialog } from './components/WorkflowDialog';
 import { WorkflowHistoryDialog } from './components/WorkflowHistoryDialog';
 import { WorkflowRunPanel } from './components/WorkflowRunPanel';
-import { WorkflowSidebar } from './components/WorkflowSidebar';
+import { WorkspaceSidebar } from './components/WorkspaceSidebar';
 import { useWorkflowRun } from './hooks/useWorkflowRun';
-import { exportWorkflow, importWorkflow, installCodeReviewExamplePlugin, listPlugins } from './lib/api';
+import { createWorkflowRunRequest, exportWorkflow, importWorkflow, installCodeReviewExamplePlugin, listPlugins, syncProjectSchedules } from './lib/api';
 import { asError, errorText, useLocaleStore, useMessages, type Message } from './lib/i18n';
-import { defaultExampleId } from './lib/workflowExamples';
+import { meetingExampleId } from './lib/workflowExamples';
 import { createId } from './lib/workflowFile';
+import { compileProjectRun, validateLink } from './lib/workflowLinks';
+import { examplesProjectId, frameId, personalProjectId, placementKey, type WorkspaceSelection } from './lib/workspaceLayout';
 import { getSelectedWorkflow, useWorkflowStore } from './stores/useWorkflowStore';
+import { useSystemStore } from './stores/useSystemStore';
 import type { AgentNodeData, PluginSummary, WorkflowNode } from './types';
 
 const button = 'inline-flex items-center justify-center gap-1.5 rounded-lg border border-gray-300 bg-white px-2.5 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50';
 
+type WorkspaceDialog = { mode: 'project'; id?: string } | { mode: 'workflow'; id?: string; projectId: string };
+
 function App() {
   const locale = useLocaleStore((state) => state.locale);
   const messages = useMessages();
-  const { canvas, common, node: nodeMessages, run, workspace, workflows } = messages;
-  const { selection, loading, loadError, saving, saveError, initialize, retrySave, openWorkflow, editCanvas, updateNodeData } = useWorkflowStore();
+  const { canvas, common, node: nodeMessages, run, workspace, workflows, projects: projectText } = messages;
+  const { selection, workflows: savedWorkflows, loading, loadError, saving, saveError, initialize, retrySave, openSelection, editCanvas, updateNodeData } = useWorkflowStore();
+  const { projects, placements, links } = useWorkflowStore((state) => state.workspace);
+  const systemConfig = useSystemStore((state) => state.config);
   const currentWorkflow = useWorkflowStore((state) => getSelectedWorkflow(state, locale));
   const [showLibrary, setShowLibrary] = useState(true);
-  const [workflowDialog, setWorkflowDialog] = useState<{ id?: string } | null>(null);
+  const [workspaceDialog, setWorkspaceDialog] = useState<WorkspaceDialog | null>(null);
+  const [focusRequest, setFocusRequest] = useState<{ target: WorkspaceSelection } | null>(null);
+  const [showFrame, setShowFrame] = useState(true);
   const [showSettings, setShowSettings] = useState(false);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [nodeType, setNodeType] = useState<WorkflowNode['type']>('agent');
@@ -44,11 +55,62 @@ function App() {
   const execution = useWorkflowRun();
   const running = execution.run?.status === 'running';
   const isExample = selection?.kind === 'example';
-  const readOnly = isExample || running;
+  const readOnly = isExample || running || !!loadError;
   const canManage = !loading && !loadError && !fileBusy && !running;
-  const selectedKey = selection?.kind + ':' + selection?.id;
+  const selectedKey = selection ? frameId(selection) : '';
   const selectedNode = currentWorkflow?.nodes.find((node) => node.id === selectedNodeId);
-  const managingWorkflow = useWorkflowStore((state) => state.workflows.find((workflow) => workflow.id === workflowDialog?.id));
+  const managingWorkflow = useWorkflowStore((state) => workspaceDialog?.mode === 'workflow' ? state.workflows.find((workflow) => workflow.id === workspaceDialog.id) : undefined);
+  const managingProject = workspaceDialog?.mode === 'project' ? projects.find(({ id }) => id === workspaceDialog.id) : undefined;
+  const projectChoices = projects.map(({ id, name }) => ({ id, name: name ?? projectText.personal }));
+  const currentProjectId = selection?.kind === 'project' ? selection.id : isExample ? examplesProjectId : currentWorkflow && placements[placementKey(currentWorkflow.id)]?.projectId;
+  const activeCanvasProjectId = currentProjectId ?? personalProjectId;
+  const currentProjectName = currentProjectId === examplesProjectId ? projectText.examples : projectChoices.find(({ id }) => id === currentProjectId)?.name;
+  const selectedProject = selection?.kind === 'project' ? projects.find(({ id }) => id === selection.id) : undefined;
+  const projectGraph = useMemo(() => {
+    if (!selectedProject || !currentProjectName) return;
+    const workflows = savedWorkflows.filter(({ id }) => placements[placementKey(id)]?.projectId === selectedProject.id);
+    const projectLinks = links.filter(({ from }) => placements[placementKey(from.workflowId)]?.projectId === selectedProject.id);
+    const errors = new Map(projectLinks.flatMap((link) => {
+      const error = validateLink(link, workflows, placements, projectLinks.filter(({ id }) => id !== link.id));
+      return error ? [[link.id, error] as const] : [];
+    }));
+    const run = errors.size ? undefined : compileProjectRun(frameId({ kind: 'project', id: selectedProject.id }), currentProjectName,
+      workflows.slice().reverse(), projectLinks, placements, selectedProject.queue === 'priority');
+    return { workflows, links: projectLinks, errors, run };
+  }, [selectedProject, savedWorkflows, currentProjectName, placements, links]);
+  const projectSchedulePlans = useMemo(() => projects.flatMap((project) => {
+    if (!project.dailyAt) return [];
+    const projectWorkflows = savedWorkflows.filter(({ id }) => placements[placementKey(id)]?.projectId === project.id);
+    if (!projectWorkflows.length) return [];
+    const projectLinks = links.filter(({ from }) => placements[placementKey(from.workflowId)]?.projectId === project.id);
+    const invalidLink = projectLinks.some((link) => validateLink(link, projectWorkflows, placements, projectLinks.filter(({ id }) => id !== link.id)));
+    if (invalidLink) return [];
+    const projectName = project.name ?? projectText.personal;
+    const compiled = compileProjectRun(
+      frameId({ kind: 'project', id: project.id }),
+      projectName,
+      projectWorkflows.slice().reverse(),
+      projectLinks,
+      placements,
+      project.queue === 'priority',
+    );
+    const incoming = new Set([
+      ...compiled.workflow.edges.map((edge) => edge.target),
+      ...compiled.options.handoffs.map((edge) => edge.target),
+    ]);
+    const inputs = Object.fromEntries(compiled.workflow.nodes.flatMap((node) => {
+      if ((node.type !== 'input' && node.type !== 'agent') || incoming.has(node.id)) return [];
+      const fallback = node.type === 'input' ? node.data.defaultValue ?? '' : '';
+      return [[node.id, project.scheduleInputs[node.id] ?? fallback]];
+    }));
+    return [{
+      projectId: project.id,
+      projectName,
+      dailyAt: project.dailyAt,
+      request: createWorkflowRunRequest(compiled.workflow, inputs, compiled.options, true),
+    }];
+  }), [projects, savedWorkflows, placements, links, projectText.personal, systemConfig]);
+  const runTarget = currentWorkflow ?? projectGraph?.run?.workflow;
   const missingExamplePlugin = isExample && currentWorkflow?.id === 'code-review' && plugins?.every((plugin) => plugin.id !== 'code-review');
 
   if (selectedNodeId !== null && !selectedNode) setSelectedNodeId(null);
@@ -76,13 +138,29 @@ function App() {
     void refreshPlugins();
   }, [initialize, refreshPlugins]);
 
-  function changeWorkflow(action: () => void) {
+  useEffect(() => {
+    if (loading || loadError) return;
+    const timeout = window.setTimeout(() => {
+      void syncProjectSchedules(projectSchedulePlans).catch((problem) => {
+        const error = asError(problem);
+        setFileNotice({
+          text: (currentMessages) => currentMessages.projects.scheduleSyncError(errorText(error, currentMessages)),
+          error: true,
+        });
+      });
+    }, 400);
+    return () => window.clearTimeout(timeout);
+  }, [loading, loadError, projectSchedulePlans, systemConfig, locale]);
+
+  function changeSelection(action: () => void, focus = false) {
     if (execution.isActive()) return;
     const previous = useWorkflowStore.getState().selection;
     action();
     const next = useWorkflowStore.getState().selection;
+    if (focus && next) setFocusRequest({ target: next });
     if (previous === next) return;
     setSelectedNodeId(null);
+    setShowFrame(!!next);
     setShowRunPanel(false);
     setExampleModelId('');
     setTestAgent(null);
@@ -90,9 +168,21 @@ function App() {
     execution.reset();
   }
 
+  function selectOnCanvas(target: WorkspaceSelection, nodeId: string | null = null, focus = false) {
+    if (execution.isActive() || fileBusy) return;
+    changeSelection(() => openSelection(target), focus);
+    setSelectedNodeId(nodeId);
+    setShowFrame(!nodeId);
+  }
+
+  function openWorkflowDialog(id: string) {
+    const projectId = placements[placementKey(id)]?.projectId ?? personalProjectId;
+    setWorkspaceDialog({ mode: 'workflow', id, projectId });
+  }
+
   function openMeetingExample(modelId: string) {
     if (execution.isActive() || fileBusy || useWorkflowStore.getState().loading) return;
-    changeWorkflow(() => openWorkflow({ kind: 'example', id: defaultExampleId }));
+    changeSelection(() => openSelection({ kind: 'example', id: meetingExampleId }), true);
     setExampleModelId(modelId);
     setShowRunPanel(true);
     setShowSettings(false);
@@ -115,7 +205,7 @@ function App() {
   }
 
   const addWorkflowNode = () => {
-    if (!currentWorkflow || readOnly || execution.isActive()) return;
+    if (!currentWorkflow || !selection || readOnly || fileBusy || execution.isActive()) return;
     const count = currentWorkflow.nodes.length;
     const base = {
       id: createId('node'),
@@ -141,6 +231,7 @@ function App() {
     }
     editCanvas(currentWorkflow.id, (graph) => ({ ...graph, nodes: [...graph.nodes, node] }));
     setSelectedNodeId(node.id);
+    setFocusRequest({ target: selection });
   };
 
   const handleFile = async (operation: 'import' | 'export') => {
@@ -151,7 +242,7 @@ function App() {
       if (operation === 'import') {
         const workflow = await importWorkflow();
         if (workflow && !execution.isActive()) {
-          changeWorkflow(() => useWorkflowStore.getState().importWorkflow(workflow));
+          changeSelection(() => useWorkflowStore.getState().importWorkflow(workflow), true);
           const imported = getSelectedWorkflow(useWorkflowStore.getState());
           if (imported) setFileNotice({ text: ({ workspace }) => workspace.imported(imported.metadata.name) });
         }
@@ -188,22 +279,22 @@ function App() {
             <PanelLeft className="h-4 w-4" />
           </button>
           <h1 className="text-xl font-bold text-gray-800">RedRed</h1>
-          <p className="max-w-64 truncate text-sm text-gray-700" title={currentWorkflow?.metadata.name}>{currentWorkflow?.metadata.name}</p>
-          {!isExample && !loading && <span role="status" className={'shrink-0 text-xs ' + (saveError ? 'text-red-700' : 'text-gray-500')}>
+          <p className="max-w-64 truncate text-sm text-gray-700" title={currentWorkflow?.metadata.name ?? currentProjectName}>{currentWorkflow?.metadata.name ?? currentProjectName}</p>
+          {!loading && !loadError && <span role="status" className={'shrink-0 text-xs ' + (saveError ? 'text-red-700' : 'text-gray-500')}>
             {saveError ? workspace.unsaved : saving ? workspace.saving : workspace.saved}
           </span>}
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {isExample && selection && (
-            <button type="button" onClick={() => changeWorkflow(() => useWorkflowStore.getState().copyWorkflow(selection))} disabled={!canManage} className={button}>
+          {selection?.kind === 'example' && (
+            <button type="button" onClick={() => changeSelection(() => useWorkflowStore.getState().copyWorkflow(selection), true)} disabled={!canManage} className={button}>
               <Copy className="h-4 w-4" /> {workflows.copyExample}
             </button>
           )}
-          {!isExample && <div className="flex gap-1">
+          {selection?.kind === 'workflow' && <div className="flex gap-1">
             <select
               aria-label={canvas.nodeType}
               value={nodeType}
-              disabled={running}
+              disabled={!canManage}
               onChange={(event) => setNodeType(event.target.value as WorkflowNode['type'])}
               className={button}
             >
@@ -212,7 +303,7 @@ function App() {
               <option value="condition">{canvas.types.condition}</option>
               <option value="output">{canvas.types.output}</option>
             </select>
-            <button onClick={addWorkflowNode} disabled={running} className={button}>
+            <button onClick={addWorkflowNode} disabled={!canManage} className={button}>
               <Plus className="h-4 w-4" /> {workspace.addNode}
             </button>
           </div>}
@@ -229,11 +320,11 @@ function App() {
           )}
           <button
             onClick={() => setShowRunPanel(true)}
-            disabled={loading || fileBusy || !currentWorkflow?.nodes.length}
+            disabled={loading || fileBusy || !runTarget?.nodes.length}
             aria-expanded={showRunPanel}
             className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"
           >
-            <Play className="h-4 w-4" /> {running ? run.status.running : run.button}
+            <Play className="h-4 w-4" /> {running ? run.status.running : selectedProject ? projectText.run : run.button}
           </button>
           <button onClick={() => setShowRunHistory(true)} className={button}>
             <History className="h-4 w-4" /> {messages.history.title}
@@ -263,36 +354,81 @@ function App() {
 
       <main className="flex min-h-0 flex-1 overflow-hidden">
         {showLibrary && (
-          <WorkflowSidebar
+          <WorkspaceSidebar
             disabled={running || fileBusy}
-            onOpen={(target) => changeWorkflow(() => openWorkflow(target))}
-            onNew={() => setWorkflowDialog({})}
-            onManage={(id) => setWorkflowDialog({ id })}
+            onOpen={(target) => selectOnCanvas(target, null, target.kind !== 'project')}
+            onNewProject={() => setWorkspaceDialog({ mode: 'project' })}
+            onNewWorkflow={(projectId) => setWorkspaceDialog({ mode: 'workflow', projectId })}
+            onManage={openWorkflowDialog}
           />
         )}
         <div className="flex min-w-0 flex-1 flex-col">
-          {isExample && currentWorkflow && (
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-200 bg-white px-4 py-2.5">
-              <p className="min-w-0 flex-1 basis-48 text-sm text-gray-700">{currentWorkflow.metadata.description}</p>
-              {missingExamplePlugin && (
-                <button type="button" onClick={() => void installExamplePlugin()} disabled={installingExamplePlugin || running} className={button}>
-                  <PackagePlus className="h-4 w-4" /> {installingExamplePlugin ? common.installing : workspace.installExample}
-                </button>
-              )}
-            </div>
-          )}
-          {!loading && currentWorkflow && (
-            <FlowEditor
-              key={selectedKey}
-              workflow={currentWorkflow}
-              readOnly={readOnly}
-              historyBlocked={fileBusy || showSettings || showRunHistory || !!workflowDialog || !!testAgent}
-              run={execution.run}
-              runPanelVisible={showRunPanel}
-              onNodeSelect={setSelectedNodeId}
-            />
+          {!loading && (
+            <ReactFlowProvider key={activeCanvasProjectId}>
+              <FlowEditor
+                projectId={activeCanvasProjectId}
+                locked={running || fileBusy || !!loadError}
+                historyBlocked={showSettings || showRunHistory || !!workspaceDialog || !!testAgent}
+                selection={selection}
+                selectedNodeId={selectedNodeId}
+                focusRequest={focusRequest}
+                onSelect={selectOnCanvas}
+                onClearNode={() => setSelectedNodeId(null)}
+                run={execution.run}
+                runPanelVisible={showRunPanel}
+              />
+            </ReactFlowProvider>
           )}
         </div>
+        {showFrame && !selectedNode && !showRunPanel && !running && selection && (currentProjectName || currentWorkflow) && (
+          <aside aria-label={selection.kind === 'project' ? projectText.details : workflows.details} className="workspace-inspector w-64 shrink-0 space-y-4 overflow-y-auto border-l border-slate-200 bg-white p-4">
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <p className="text-xs text-slate-500">{selection.kind === 'project' ? projectText.details : currentProjectName}</p>
+                <h2 className="mt-1 break-words font-semibold text-slate-900">{currentWorkflow?.metadata.name ?? currentProjectName}</h2>
+              </div>
+              <button type="button" onClick={() => setShowFrame(false)} aria-label={projectText.closeProperties} className="shrink-0 rounded p-1 text-slate-600 hover:bg-slate-100">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            {selectedProject && projectGraph && (
+              <>
+                <p className="text-sm text-slate-600">{projectText.workflowCount(projectGraph.workflows.length)}</p>
+                <div className="flex flex-wrap gap-2">
+                  <button type="button" disabled={!canManage} onClick={() => setWorkspaceDialog({ mode: 'workflow', projectId: selectedProject.id })} className={button}>
+                    <Plus className="h-4 w-4" /> {workflows.new}
+                  </button>
+                  <button type="button" disabled={!canManage} onClick={() => setWorkspaceDialog({ mode: 'project', id: selectedProject.id })} className={button}>{projectText.manage}</button>
+                </div>
+                {!!projectGraph.errors.size && <p role="alert" className="text-xs text-red-800">{projectText.invalidLinks}</p>}
+                <ProjectSettings key={selectedProject.id} project={selectedProject} workflows={projectGraph.workflows} links={projectGraph.links} errors={projectGraph.errors} disabled={!canManage} />
+              </>
+            )}
+            {currentWorkflow?.metadata.description && <p className="break-words text-sm text-slate-600">{currentWorkflow.metadata.description}</p>}
+            {selection.kind === 'workflow' && (
+              <>
+                <label className="block space-y-1.5 text-xs font-medium text-slate-600">
+                  <span>{workflows.priority}</span>
+                  <select
+                    aria-label={workflows.priority}
+                    value={placements[placementKey(selection.id)]?.priority ?? 0}
+                    disabled={!canManage}
+                    onChange={(event) => useWorkflowStore.getState().setWorkflowPriority(selection.id, Number(event.target.value))}
+                    className="w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-sm text-slate-900"
+                  >
+                    {workflows.priorities.map((label, priority) => <option key={priority} value={priority}>{label}</option>)}
+                  </select>
+                </label>
+                <button type="button" disabled={!canManage} onClick={() => openWorkflowDialog(selection.id)} className={button}>{workflows.manage}</button>
+              </>
+            )}
+            {missingExamplePlugin && (
+              <button type="button" onClick={() => void installExamplePlugin()} disabled={installingExamplePlugin} className={button}>
+                <PackagePlus className="h-4 w-4" /> {installingExamplePlugin ? common.installing : workspace.installExample}
+              </button>
+            )}
+          </aside>
+        )}
         {currentWorkflow && selectedNode?.type === 'agent' && (
           <div className={showRunPanel || running ? 'hidden' : 'flex shrink-0'}>
             <NodePropertiesPanel
@@ -315,7 +451,7 @@ function App() {
         {currentWorkflow && selectedNode && selectedNode.type !== 'agent' && !showRunPanel && !running && (
           <aside
             onFocusCapture={() => { propertyEditGroup.current = Symbol(); }}
-            className="w-80 shrink-0 space-y-5 overflow-y-auto border-l border-gray-200 bg-white p-4"
+            className="workspace-inspector w-80 shrink-0 space-y-5 overflow-y-auto border-l border-gray-200 bg-white p-4"
           >
             <div className="flex justify-between">
               <h2 className="font-semibold text-gray-800">{canvas.properties[selectedNode.type]}</h2>
@@ -358,14 +494,17 @@ function App() {
             )}
           </aside>
         )}
-        {currentWorkflow && (
+        {runTarget && (
           <WorkflowRunPanel
             key={selectedKey}
-            workflow={currentWorkflow}
+            workflow={runTarget}
             execution={execution}
             onClose={() => setShowRunPanel(false)}
             visible={showRunPanel}
             fileBusy={fileBusy}
+            onFileBusyChange={setFileBusy}
+            projectRun={projectGraph?.run?.options}
+            projectWorkflowNames={projectGraph?.run?.workflowNames}
             example={isExample ? {
               modelId: exampleModelId,
               onModelChange: setExampleModelId,
@@ -389,24 +528,34 @@ function App() {
       />
       {testAgent && <AgentTester nodeData={testAgent} onClose={() => setTestAgent(null)} />}
       {showRunHistory && <WorkflowHistoryDialog liveRun={execution.run} onClose={() => setShowRunHistory(false)} />}
-      {workflowDialog && (
+      {workspaceDialog && (
         <WorkflowDialog
-          workflow={managingWorkflow}
-          onClose={() => setWorkflowDialog(null)}
-          onSave={(name) => {
+          mode={workspaceDialog.mode}
+          initialName={managingWorkflow?.metadata.name ?? (managingProject ? managingProject.name ?? projectText.personal : undefined)}
+          projectPicker={workspaceDialog.mode === 'workflow' ? { id: workspaceDialog.projectId, choices: projectChoices } : undefined}
+          onClose={() => setWorkspaceDialog(null)}
+          onSave={(name, projectId) => {
             const state = useWorkflowStore.getState();
-            if (managingWorkflow) state.renameWorkflow(managingWorkflow.id, name);
-            else changeWorkflow(() => state.createWorkflow(name));
-            setWorkflowDialog(null);
+            if (managingProject) state.renameProject(managingProject.id, name);
+            else if (managingWorkflow) {
+              state.updateWorkflow(managingWorkflow.id, name, projectId);
+              if (workspaceDialog.mode === 'workflow' && workspaceDialog.projectId !== projectId) {
+                selectOnCanvas({ kind: 'workflow', id: managingWorkflow.id }, null, true);
+              }
+            } else if (workspaceDialog.mode === 'project') changeSelection(() => state.createProject(name), true);
+            else changeSelection(() => state.createWorkflow(name, projectId), true);
+            setWorkspaceDialog(null);
           }}
-          onCopy={() => {
-            if (managingWorkflow) changeWorkflow(() => useWorkflowStore.getState().copyWorkflow({ kind: 'workflow', id: managingWorkflow.id }));
-            setWorkflowDialog(null);
-          }}
-          onDelete={() => {
-            if (managingWorkflow) changeWorkflow(() => useWorkflowStore.getState().deleteWorkflow(managingWorkflow.id));
-            setWorkflowDialog(null);
-          }}
+          onCopy={managingWorkflow ? () => {
+            changeSelection(() => useWorkflowStore.getState().copyWorkflow({ kind: 'workflow', id: managingWorkflow.id }), true);
+            setWorkspaceDialog(null);
+          } : undefined}
+          onDelete={managingWorkflow || (managingProject && managingProject.id !== personalProjectId && !Object.values(placements).some(({ projectId }) => projectId === managingProject.id)) ? () => {
+            const state = useWorkflowStore.getState();
+            if (managingWorkflow) changeSelection(() => state.deleteWorkflow(managingWorkflow.id), true);
+            else if (managingProject) changeSelection(() => state.deleteProject(managingProject.id), true);
+            setWorkspaceDialog(null);
+          } : undefined}
         />
       )}
     </div>

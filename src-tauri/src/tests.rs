@@ -2,8 +2,9 @@ use crate::{
     agent::{self, ModelConnectionConfig, ModelConnectionError},
     history,
     locale::Locale,
-    plugins,
+    plugins, read_meeting_notes,
     workflow::{self, NodeRun, NodeStatus, RunIdentity, RunStatus, WorkflowRun},
+    write_export, MEETING_NOTES_MAX_BYTES,
 };
 use axum::{
     extract::{Path as RoutePath, State},
@@ -402,7 +403,7 @@ fn test_run(request: &workflow::WorkflowRequest) -> WorkflowRun {
             workflow_id: "test-workflow".into(),
             workflow_name: "测试工作流".into(),
         },
-        request,
+        Some(request),
     )
 }
 
@@ -414,7 +415,7 @@ async fn run_request_in_locale(value: Value, directory: &Path, locale: Locale) -
     let request = serde_json::from_value(value).unwrap();
     let mut run = test_run(&request);
     workflow::execute(
-        request,
+        &request,
         directory,
         &mut run,
         &CancellationToken::new(),
@@ -578,7 +579,7 @@ fn start_run(
             history::save(&runs, &run, false).unwrap();
         }
         workflow::execute(
-            request,
+            &request,
             &directory.join("plugins"),
             &mut run,
             &cancellation,
@@ -684,6 +685,65 @@ async fn scheduler_limits_parallel_work_and_runs_remaining_nodes() {
     let run = finish(task).await;
     assert_eq!(run.summary.status, RunStatus::Completed);
     assert_eq!(services.requests.model.lock().unwrap().len(), 6);
+}
+
+#[tokio::test]
+async fn project_handoff_supplies_downstream_input() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut request = json!({
+        "nodes": [
+            { "id": "source-input", "type": "input", "data": { "label": "Source" } },
+            { "id": "source-output", "type": "output", "data": { "label": "Draft" } },
+            { "id": "target-input", "type": "input", "data": { "label": "Review input", "defaultValue": "default" } },
+            { "id": "target-output", "type": "output", "data": { "label": "Review result" } }
+        ],
+        "edges": [
+            { "source": "source-input", "target": "source-output" },
+            { "source": "target-input", "target": "target-output" }
+        ],
+        "handoffs": [{ "source": "source-output", "target": "target-input" }],
+        "inputs": { "source-input": "draft text", "target-input": "ignored override" }
+    });
+    let report = run_request_in_locale(request.clone(), directory.path(), Locale::En).await;
+    assert_eq!(report.summary.status, RunStatus::Completed);
+    assert_eq!(
+        report.nodes[3].result.as_ref().unwrap().output,
+        "draft text"
+    );
+
+    request["handoffs"][0]["target"] = json!("target-output");
+    let report = run_request_in_locale(request, directory.path(), Locale::En).await;
+    assert_eq!(report.summary.status, RunStatus::Failed);
+    assert!(report
+        .error
+        .unwrap()
+        .contains("must connect an output to an input"));
+}
+
+#[tokio::test]
+async fn project_priority_orders_ready_nodes_and_keeps_ties_in_order() {
+    let services = MockServices::start().await;
+    let directory = tempfile::tempdir().unwrap();
+    let nodes: Vec<_> = (0..6)
+        .map(|i| agent_node(&format!("node-{i}"), "hold", &services.url))
+        .collect();
+    let (task, mut updates) = start_run(
+        json!({ "nodes": nodes, "edges": [], "priorities": { "node-4": 2, "node-5": 2, "node-3": 1 } }),
+        directory.path().to_owned(),
+        CancellationToken::new(),
+        false,
+    );
+    timeout(Duration::from_secs(5), async {
+        for id in ["node-4", "node-5", "node-3", "node-0"] {
+            let node = updates.recv().await.unwrap();
+            assert_eq!(node.id, id);
+            assert_eq!(node.status, NodeStatus::Running);
+        }
+    })
+    .await
+    .unwrap();
+    services.requests.release.add_permits(6);
+    assert_eq!(finish(task).await.summary.status, RunStatus::Completed);
 }
 
 #[tokio::test]
@@ -805,16 +865,68 @@ async fn unfinished_history_is_reopened_as_interrupted() {
 }
 
 #[tokio::test]
+async fn meeting_notes_accept_utf8_text_and_reject_unusable_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let notes = directory.path().join("Notes.TXT");
+    fs::write(&notes, "\u{feff}试用版\n").unwrap();
+    let imported = read_meeting_notes(notes.clone(), Locale::En).await.unwrap();
+    assert_eq!(imported.name, "Notes.TXT");
+    assert_eq!(imported.content, "试用版\n");
+
+    for (content, message) in [
+        (&b" \n\t"[..], "The selected file is empty."),
+        (&[0xff][..], "Save the notes as UTF-8 text and try again."),
+    ] {
+        fs::write(&notes, content).unwrap();
+        assert_eq!(
+            read_meeting_notes(notes.clone(), Locale::En)
+                .await
+                .err()
+                .as_deref(),
+            Some(message)
+        );
+    }
+
+    fs::File::create(&notes)
+        .unwrap()
+        .set_len(MEETING_NOTES_MAX_BYTES + 1)
+        .unwrap();
+    assert_eq!(
+        read_meeting_notes(notes, Locale::ZhCn)
+            .await
+            .err()
+            .as_deref(),
+        Some("请选择不超过 1 MiB 的文件。")
+    );
+
+    let wrong_extension = directory.path().join("Notes.json");
+    fs::write(&wrong_extension, "{}").unwrap();
+    assert_eq!(
+        read_meeting_notes(wrong_extension, Locale::En)
+            .await
+            .err()
+            .as_deref(),
+        Some("Choose a .txt or .md file.")
+    );
+}
+
+#[tokio::test]
 async fn meeting_example_runs_both_routes_and_reopens_the_selected_branch() {
     let services = MockServices::start().await;
     let example: Value =
         serde_json::from_str(include_str!("../../examples/parallel-notes.workflow.json")).unwrap();
+    let sample_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/meeting-notes-sample.md");
+    let sample = read_meeting_notes(sample_path, Locale::En).await.unwrap();
     for selected in [true, false] {
         let directory = tempfile::tempdir().unwrap();
         let mut request = example.clone();
-        if !selected {
-            request["inputs"] = json!({ "notes": "本次会议没有待办。" });
-        }
+        let notes = if selected {
+            &sample.content
+        } else {
+            "本次会议没有待办。"
+        };
+        request["inputs"] = json!({ "notes": notes });
         for node in request["nodes"].as_array_mut().unwrap() {
             let model = match node["id"].as_str() {
                 Some("decisions") => "hold",
@@ -871,6 +983,7 @@ async fn meeting_example_runs_both_routes_and_reopens_the_selected_branch() {
             .iter()
             .find(|entry| entry["model"] == "notes-actions")
             .unwrap();
+        assert_eq!(extractor["messages"][1]["content"], notes);
         assert!(extractor["messages"][0]["content"]
             .as_str()
             .unwrap()
@@ -886,7 +999,13 @@ async fn meeting_example_runs_both_routes_and_reopens_the_selected_branch() {
             })
         );
         assert_eq!(saved.nodes[4].status, checklist_status);
-        assert_eq!(saved.nodes[6].result.as_ref().unwrap().output, "汇总结果");
+        let minutes = &saved.nodes[6].result.as_ref().unwrap().output;
+        assert_eq!(minutes, "汇总结果");
+        let export = directory.path().join("meeting-minutes.md");
+        write_export(export.clone(), minutes.clone(), Locale::En)
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(export).unwrap(), *minutes);
     }
 }
 

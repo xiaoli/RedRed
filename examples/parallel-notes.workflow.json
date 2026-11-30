@@ -88,7 +88,7 @@
         "label": "汇总纪要",
         "role": "会议纪要编辑",
         "modelId": "openai/gpt-4.1-mini",
-        "systemPrompt": "根据上游内容输出简洁的会议纪要，列出决策、待办和待讨论事项。附有行动清单时纳入纪要。上游 JSON 的 has_action_items 为 false 时，待办写「无」。"
+        "systemPrompt": "根据上游内容输出简洁的会议纪要，用 Markdown 标题和列表组织决策、待办和待讨论事项。附有行动清单时纳入纪要。上游 JSON 的 has_action_items 为 false 时，待办写「无」。"
       }
     },
     {
