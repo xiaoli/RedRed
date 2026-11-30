@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Download, FolderOpen, Play, Square, X } from 'lucide-react';
-import { exportMeetingMinutes, importMeetingNotes } from '../lib/api';
+import { exportMeetingMinutes, importMeetingNotes, isElixirRunId } from '../lib/api';
 import { LocalizedError, asError, errorText, useListFormatter, useMessages } from '../lib/i18n';
 import { meetingExampleId, quickSummaryExampleId } from '../lib/workflowExamples';
 import type { WorkflowRunOptions } from '../lib/workflowLinks';
@@ -50,7 +50,7 @@ export function WorkflowRunPanel({ workflow, execution, onClose, visible, fileBu
   ]));
   const running = run?.status === 'running';
   const meetingExample = !!example && workflow.id === meetingExampleId;
-  const backgroundExample = !!example && workflow.id === quickSummaryExampleId;
+  const background = meetingExample ? 'preferred' : example && workflow.id === quickSummaryExampleId ? 'required' : undefined;
   const completedMinutes = meetingExample && run?.status === 'completed' && run.workflowId === workflow.id
     ? run.nodes.find((node) => node.nodeType === 'output' && node.status === 'completed')?.result?.output
     : undefined;
@@ -104,13 +104,13 @@ export function WorkflowRunPanel({ workflow, execution, onClose, visible, fileBu
   function runWorkflow() {
     setMinutesSaved(false);
     setMinutesError(null);
-    if (!modelOverride) return start(workflow, inputs, projectRun, projectId, backgroundExample);
+    if (!modelOverride) return start(workflow, inputs, projectRun, projectId, background);
     return start({
       ...workflow,
       nodes: workflow.nodes.map((node) => node.type === 'agent' && node.data.modelId !== modelOverride
         ? { ...node, data: { ...node.data, modelId: modelOverride, reasoningParams: undefined, temperature: undefined } }
         : node),
-    }, inputs, projectRun, projectId, backgroundExample);
+    }, inputs, projectRun, projectId, background);
   }
 
   return (
@@ -191,6 +191,9 @@ export function WorkflowRunPanel({ workflow, execution, onClose, visible, fileBu
             </div>
           );
         })}
+        {meetingExample && run?.status === 'running' && !isElixirRunId(run.id) && (
+          <p role="status" className="text-sm text-slate-600">{text.meetingFiles.desktopRun}</p>
+        )}
         {error && <p role="alert" className="break-words rounded-lg bg-red-50 p-3 text-sm text-red-800">{errorText(error, messages)}</p>}
         {run && <WorkflowRunResults key={run.id} run={run} />}
         {historyError && <p role="alert" className="break-words rounded-lg bg-amber-50 p-3 text-sm text-amber-900">{text.saveHistoryError(historyError)}</p>}

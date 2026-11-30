@@ -202,6 +202,7 @@ export const zhCN: typeof en = {
       open: '选择会议记录文件',
       selected: (name) => '已选择 ' + name,
       recipient: (provider) => '开始运行后，会议记录将发送给 ' + provider + '。',
+      desktopRun: '请保持 RedRed 开启，直到本次运行结束。',
       save: '保存纪要（.md）',
       saved: '会议纪要已保存。',
       openError: (details) => '无法打开会议记录。' + details,

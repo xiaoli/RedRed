@@ -49,15 +49,15 @@ export function useWorkflowRun() {
     };
   }, [backgroundId]);
 
-  async function start(workflow: Workflow, inputs: Record<string, string>, options?: WorkflowRunOptions, projectId?: string, background = false) {
+  async function start(workflow: Workflow, inputs: Record<string, string>, options?: WorkflowRunOptions, projectId?: string, background?: 'preferred' | 'required') {
     if (activeId.current) return;
-    const id = createId(background ? 'run-elixir' : 'run');
+    let id = createId(background ? 'run-elixir' : 'run');
     let watching = false;
     activeId.current = id;
     setError(null);
     setRefreshError(null);
     setHistoryError(null);
-    setRun({
+    const initialRun: WorkflowRun = {
       id,
       workflowId: workflow.id,
       workflowName: workflow.metadata.name,
@@ -76,17 +76,23 @@ export function useWorkflowRun() {
         error: null,
       })),
       error: null,
-    });
+    };
+    setRun(initialRun);
     try {
       if (background) {
-        const snapshot = await startElixirWorkflow(id, workflow, inputs);
-        setRun(snapshot);
-        if (snapshot.status === 'running') {
-          watching = true;
-          setCanCancel(true);
-          setBackgroundId(id);
+        const snapshot = await startElixirWorkflow(id, workflow, inputs, background === 'preferred');
+        if (snapshot) {
+          setRun(snapshot);
+          if (snapshot.status === 'running') {
+            watching = true;
+            setCanCancel(true);
+            setBackgroundId(id);
+          }
+          return;
         }
-        return;
+        id = createId('run');
+        activeId.current = id;
+        setRun({ ...initialRun, id });
       }
       const result = await executeWorkflow(id, workflow, inputs, (update) => {
         if (activeId.current !== update.runId) return;

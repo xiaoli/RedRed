@@ -47,7 +47,7 @@ defmodule RedRed.Router do
         respond(conn, RedRed.Runs.start(snapshot, plan, locale), 202)
 
       :error ->
-        respond(conn, {:error, :unsupported_workflow})
+        respond(conn, {:error, :invalid_workflow})
     end
   end
 
@@ -76,8 +76,8 @@ defmodule RedRed.Router do
   defp respond(conn, {:error, :not_found}, _status), do: reply(conn, 404, %{error: "notFound"})
   defp respond(conn, {:error, :running}, _status), do: reply(conn, 409, %{error: "running"})
 
-  defp respond(conn, {:error, :unsupported_workflow}, _status),
-    do: reply(conn, 422, %{error: "unsupportedWorkflow"})
+  defp respond(conn, {:error, :invalid_workflow}, _status),
+    do: reply(conn, 422, %{error: "invalidWorkflow"})
 
   defp respond(conn, {:error, :storage}, _status), do: reply(conn, 500, %{error: "storage"})
 

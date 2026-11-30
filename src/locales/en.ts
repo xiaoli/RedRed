@@ -198,6 +198,7 @@ export const en = {
       open: 'Choose notes file',
       selected: (name: string) => 'Selected file · ' + name,
       recipient: (provider: string) => 'Starting the run sends these notes to ' + provider + '.',
+      desktopRun: 'Keep RedRed open until this run finishes.',
       save: 'Save minutes (.md)',
       saved: 'Meeting minutes saved.',
       openError: (details: string) => 'Could not open the notes. ' + details,

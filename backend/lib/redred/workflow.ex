@@ -1,5 +1,8 @@
 defmodule RedRed.Workflow do
   alias RedRed.{Model, Runs}
+  alias RedRed.Workflow.Graph
+
+  @max_parallel_nodes 4
 
   def valid_id?(id), do: is_binary(id) and Regex.match?(~r/\Arun-elixir-[0-9a-f]{32}\z/, id)
 
@@ -11,18 +14,10 @@ defmodule RedRed.Workflow do
       when is_binary(workflow_id) and is_binary(name) and is_list(nodes) and is_list(edges) and
              is_map(inputs) and locale in ["en", "zh-CN"] do
     with true <- valid_id?(id),
-         %{"input" => [input], "agent" => [agent], "output" => [output]} <-
-           Enum.group_by(nodes, fn
-             %{"type" => type} -> type
-             _ -> nil
-           end),
-         true <- length(nodes) == 3 and Enum.all?(nodes, &valid_node?/1),
-         true <- MapSet.size(MapSet.new(nodes, & &1["id"])) == 3,
-         true <- connected?(edges, input, agent, output),
+         true <- nodes != [] and Enum.all?(nodes, &valid_node?/1),
          true <- request["handoffs"] in [nil, []] and request["priorities"] in [nil, %{}],
-         true <- supported_agent?(agent["data"]),
-         text when is_binary(text) <-
-           Map.get(inputs, input["id"], input["data"]["defaultValue"] || "") do
+         true <- Enum.all?(inputs, fn {_, text} -> is_binary(text) end),
+         {:ok, graph} <- Graph.build(nodes, edges) do
       run = %{
         "id" => id,
         "workflowId" => workflow_id,
@@ -35,7 +30,7 @@ defmodule RedRed.Workflow do
         "error" => nil
       }
 
-      {:ok, run, {input["id"], agent["id"], output["id"], text, agent["data"]}, locale}
+      {:ok, run, Map.put(graph, :inputs, inputs), locale}
     else
       _ -> :error
     end
@@ -43,19 +38,15 @@ defmodule RedRed.Workflow do
 
   def prepare(_), do: :error
 
-  def execute(id, {input, agent, output, text, config}, locale) do
-    with :ok <- Runs.update(id, &(&1 |> put_result(input, text) |> start_node(agent))) do
-      case Model.run_agent(config, text, locale) do
-        {:ok, reply} ->
-          Runs.update(
-            id,
-            &(&1 |> put_result(agent, reply) |> put_result(output, reply) |> finish("completed"))
-          )
+  def execute(id, graph, locale) do
+    state = %{
+      ready: :queue.from_list(graph.ready),
+      remaining: graph.remaining,
+      settled: %{},
+      running: %{}
+    }
 
-        {:error, error} ->
-          Runs.update(id, &(&1 |> fail_node(agent, error) |> finish("failed", error)))
-      end
-    end
+    dispatch(id, graph, locale, state)
   end
 
   def finish(run, status, error \\ nil) do
@@ -65,6 +56,9 @@ defmodule RedRed.Workflow do
       Enum.map(run["nodes"], fn node ->
         case {status, node["status"]} do
           {"cancelled", current} when current in ["waiting", "running"] ->
+            %{node | "status" => "cancelled", "finishedAt" => time}
+
+          {"failed", "running"} ->
             %{node | "status" => "cancelled", "finishedAt" => time}
 
           {"interrupted", "running"} ->
@@ -81,26 +75,176 @@ defmodule RedRed.Workflow do
     %{run | "nodes" => nodes, "status" => status, "finishedAt" => time, "error" => error}
   end
 
-  defp valid_node?(%{"id" => id, "data" => %{"label" => label}}),
-    do: is_binary(id) and String.trim(id) != "" and is_binary(label)
+  defp valid_node?(%{"id" => id, "type" => type, "data" => %{"label" => label} = data})
+       when is_binary(id) and is_binary(label) do
+    String.trim(id) != "" and valid_data?(type, data)
+  end
 
   defp valid_node?(_), do: false
 
-  defp connected?(edges, input, agent, output) do
-    actual =
-      Enum.map(edges, fn
-        %{"source" => source, "target" => target} -> {source, target}
-        _ -> nil
+  defp valid_data?("agent", data) do
+    data["pluginIds"] in [nil, []] and data["knowledgeIds"] in [nil, []] and
+      (is_nil(data["outputSchema"]) or is_map(data["outputSchema"]))
+  end
+
+  defp valid_data?("input", data),
+    do: is_nil(data["defaultValue"]) or is_binary(data["defaultValue"])
+
+  defp valid_data?("output", _), do: true
+
+  defp valid_data?("condition", %{"field" => field}) when is_binary(field),
+    do: String.trim(field) != ""
+
+  defp valid_data?(_, _), do: false
+
+  defp dispatch(id, graph, locale, state) when map_size(state.running) < @max_parallel_nodes do
+    case :queue.out(state.ready) do
+      {{:value, node_id}, ready} ->
+        state = start_ready_node(id, graph, locale, %{state | ready: ready}, node_id)
+        dispatch(id, graph, locale, state)
+
+      {:empty, _} ->
+        await_node(id, graph, locale, state)
+    end
+  end
+
+  defp dispatch(id, graph, locale, state), do: await_node(id, graph, locale, state)
+
+  defp start_ready_node(id, graph, locale, state, node_id) do
+    incoming = Map.get(graph.upstream, node_id, [])
+
+    # A skipped branch settles its edges without providing a result.
+    sources =
+      for {source, branch} <- incoming,
+          {result, ^branch} <- [Map.fetch!(state.settled, source)],
+          do: {source, result}
+
+    if incoming != [] and sources == [] do
+      persist(
+        id,
+        &update_node(&1, node_id, fn node ->
+          %{node | "status" => "skipped", "finishedAt" => now()}
+        end)
+      )
+
+      settle(state, graph, node_id, :skipped)
+    else
+      node = Map.fetch!(graph.nodes, node_id)
+      input = node_input(graph, node, sources)
+      persist(id, &start_node(&1, node_id))
+      # Linked tasks stop with the workflow coordinator when the run is cancelled.
+      task = Task.async(fn -> run_node(node, input, locale) end)
+      %{state | running: Map.put(state.running, task.ref, {node_id, task})}
+    end
+  end
+
+  defp await_node(id, _graph, _locale, %{running: running}) when map_size(running) == 0 do
+    persist(id, &finish(&1, "completed"))
+  end
+
+  defp await_node(id, graph, locale, %{running: running} = state) do
+    receive do
+      {ref, outcome} when is_map_key(running, ref) ->
+        Process.demonitor(ref, [:flush])
+        {{node_id, _task}, running} = Map.pop!(running, ref)
+
+        case outcome do
+          {:ok, result, branch} ->
+            persist(id, &put_result(&1, node_id, result, branch))
+            state = settle(%{state | running: running}, graph, node_id, {result, branch})
+            dispatch(id, graph, locale, state)
+
+          {:error, error} ->
+            Enum.each(running, fn {_, {_, task}} -> Task.shutdown(task, :brutal_kill) end)
+            persist(id, &(&1 |> fail_node(node_id, error) |> finish("failed", error)))
+        end
+    end
+  end
+
+  defp settle(state, graph, node_id, outcome) do
+    {remaining, ready} =
+      Enum.reduce(Map.get(graph.downstream, node_id, []), {state.remaining, state.ready}, fn
+        target, {remaining, ready} ->
+          count = Map.fetch!(remaining, target) - 1
+          ready = if count == 0, do: :queue.in(target, ready), else: ready
+          {Map.put(remaining, target, count), ready}
       end)
 
-    expected = [{input["id"], agent["id"]}, {agent["id"], output["id"]}]
-    length(edges) == 2 and MapSet.new(actual) == MapSet.new(expected)
+    %{
+      state
+      | remaining: remaining,
+        ready: ready,
+        settled: Map.put(state.settled, node_id, outcome)
+    }
   end
 
-  defp supported_agent?(data) do
-    data["pluginIds"] in [nil, []] and data["knowledgeIds"] in [nil, []] and
-      is_nil(data["outputSchema"])
+  defp node_input(graph, %{"id" => id, "data" => data}, []) do
+    text_result(Map.get(graph.inputs, id, data["defaultValue"] || ""))
   end
+
+  defp node_input(_graph, _node, [{_source, result}]), do: result
+
+  defp node_input(graph, _node, sources) do
+    sources
+    |> Enum.map_join("\n\n", fn {source, result} ->
+      graph.nodes[source]["data"]["label"] <> "\n" <> result["output"]
+    end)
+    |> text_result()
+  end
+
+  defp run_node(%{"type" => "agent", "data" => config}, input, locale) do
+    with {:ok, result} <- Model.run_agent(config, input["output"], locale) do
+      {:ok, result, nil}
+    end
+  end
+
+  defp run_node(%{"type" => "condition", "data" => %{"field" => field}}, input, locale) do
+    field = String.trim(field)
+
+    case input do
+      %{"jsonOutput" => %{^field => value}} when is_boolean(value) ->
+        {:ok, input, to_string(value)}
+
+      %{"jsonOutput" => json} ->
+        if Map.has_key?(json, field) do
+          {:error,
+           localized(
+             locale,
+             "The field “#{field}” in the upstream JSON must be a boolean.",
+             "上游 JSON 的字段「#{field}」须为布尔值"
+           )}
+        else
+          {:error,
+           localized(
+             locale,
+             "Upstream JSON is missing the field “#{field}”.",
+             "上游 JSON 缺少字段「#{field}」"
+           )}
+        end
+
+      _ ->
+        {:error,
+         localized(
+           locale,
+           "The condition requires validated JSON from upstream. Check the upstream Agent’s output format.",
+           "条件需要上游提供经过校验的 JSON 输出，请检查上游 Agent 的输出格式"
+         )}
+    end
+  end
+
+  defp run_node(_node, input, _locale), do: {:ok, input, nil}
+
+  defp text_result(text), do: %{"output" => text, "skills" => [], "toolCalls" => []}
+
+  defp persist(id, update) do
+    case Runs.update(id, update) do
+      :ok -> :ok
+      {:error, reason} -> exit({:shutdown, reason})
+    end
+  end
+
+  defp localized("zh-CN", _en, zh), do: zh
+  defp localized(_locale, en, _zh), do: en
 
   defp initial_node(%{"id" => id, "type" => type, "data" => %{"label" => label}}) do
     %{
@@ -118,18 +262,17 @@ defmodule RedRed.Workflow do
   defp start_node(run, id),
     do: update_node(run, id, &%{&1 | "status" => "running", "startedAt" => now()})
 
-  defp put_result(run, id, text) do
+  defp put_result(run, id, result, branch) do
     time = now()
-    result = %{"output" => text, "skills" => [], "toolCalls" => []}
 
     update_node(run, id, fn node ->
       %{
         node
         | "status" => "completed",
-          "startedAt" => node["startedAt"] || time,
           "finishedAt" => time,
           "result" => result
       }
+      |> Map.put("selectedBranch", branch)
     end)
   end
 

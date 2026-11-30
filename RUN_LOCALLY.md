@@ -22,17 +22,20 @@ npm run tauri:dev
 ```sh
 cd backend
 mix local.hex --force
+mix local.rebar --force
 mix deps.get
 mix run --no-halt
 ```
 
 第二个终端运行 `npm run tauri:dev`。在「系统设置 → 模型提供商」配置兼容 Chat Completions 的模型并测试连接。后台服务运行时会处理连接测试。
 
-打开「Playground → 文本摘要」，选好模型后开始运行。在 Agent 执行中用 `⌘Q` 退出 RedRed，保持后台服务运行。重新打开桌面应用，通过「运行历史」查看同一条运行的进度和结果，或取消仍在进行的运行。后台会把运行记录写入应用数据目录下的 `elixir/runs`。停止并重启后台后，未完成的运行会显示为「已中断」。
+打开「Playground → 会议纪要整理」或「Playground → 文本摘要」，选好模型后开始运行。在 Agent 执行中退出 RedRed，保持后台服务运行。重新打开桌面应用，通过「运行历史」查看同一条运行的进度和结果，或取消仍在进行的运行。后台会把运行记录写入应用数据目录下的 `elixir/runs`。停止并重启后台后，未完成的运行会显示为「已中断」。
+
+「会议纪要整理」在后台服务可用时由 Elixir 执行。后台服务未启动时，桌面应用会执行该示例，并提示保持应用开启。
 
 开发时可为后台单独设置 `REDRED_BACKEND_DIR`，两个终端应使用相同的值。服务默认监听本机的 17543 端口，若端口被占用，可在启动后台时指定 `REDRED_BACKEND_PORT`。
 
-在 `backend` 目录运行 `mix test` 可用本机模拟模型验证任务重连、去重和取消。
+在 `backend` 目录运行 `mix test` 可用本机模拟模型验证会议的两条分支、JSON 校验、任务重连和取消。
 
 已构建 Elixir release 时，也可以在 `backend` 目录运行 `RELEASE_DISTRIBUTION=none _build/prod/rel/redred/bin/redred start`。该构建自带 Erlang 运行时。开发者可用 `MIX_ENV=prod mix release` 生成这份构建。
 

@@ -197,20 +197,37 @@ async fn start_elixir_run(
     run: workflow::RunIdentity,
     request: Value,
     locale: Locale,
-) -> Result<workflow::WorkflowRun, String> {
+    allow_desktop_fallback: bool,
+) -> Result<Option<workflow::WorkflowRun>, String> {
+    use elixir_backend::Error;
+
     if !elixir_backend::is_run_id(&run.id) {
         return Err(locale.text("The run ID is invalid.", "运行 ID 无效").into());
     }
     let directory = Backend::directory(&app_data_directory(&app)?);
-    let backend = Backend::required(&directory).map_err(|error| error.message(locale))?;
-    backend
-        .request(
-            Method::POST,
-            "/v1/runs",
-            Some(json!({ "run": run, "request": request, "locale": locale })),
-        )
-        .await
-        .map_err(|error| error.message(locale))
+    let result = match Backend::required(&directory) {
+        Ok(backend) => {
+            backend
+                .request(
+                    Method::POST,
+                    "/v1/runs",
+                    Some(json!({ "run": run, "request": request, "locale": locale })),
+                )
+                .await
+        }
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(run) => Ok(Some(run)),
+        Err(Error::Unavailable) if allow_desktop_fallback => Ok(None),
+        // Older services reject the meeting example before accepting a run.
+        Err(Error::Response(ref value))
+            if allow_desktop_fallback && value["error"] == "unsupportedWorkflow" =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error.message(locale)),
+    }
 }
 
 #[tauri::command]

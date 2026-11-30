@@ -27,6 +27,7 @@ pub(crate) struct Backend {
 
 pub(crate) enum Error {
     Unavailable,
+    RequestFailed,
     Response(Value),
 }
 
@@ -34,21 +35,21 @@ impl Error {
     pub(crate) fn message(self, locale: Locale) -> String {
         let name = match &self {
             Self::Response(value) => value.get("error").and_then(Value::as_str),
-            Self::Unavailable => None,
+            Self::Unavailable | Self::RequestFailed => None,
         };
         locale
             .text(
                 match name {
                     Some("notFound") => "The run record could not be found.",
                     Some("running") => "Wait for the run to finish before deleting it.",
-                    Some("unsupportedWorkflow") => "The background service supports an Input → Agent → Output workflow with text output.",
+                    Some("unsupportedWorkflow" | "invalidWorkflow") => "The background service could not run this workflow. Check the node connections and that the service is up to date.",
                     Some("storage") => "The background service could not read or save the run.",
                     _ => "Start the RedRed Elixir service and try again.",
                 },
                 match name {
                     Some("notFound") => "找不到运行记录。",
                     Some("running") => "运行结束后才能删除记录。",
-                    Some("unsupportedWorkflow") => "后台服务支持「输入 → Agent → 输出」且返回文本的工作流。",
+                    Some("unsupportedWorkflow" | "invalidWorkflow") => "后台服务无法执行这个工作流。请检查节点连线，并确认后台服务版本已更新。",
                     Some("storage") => "后台服务无法读取或保存运行记录。",
                     _ => "请启动 RedRed 的 Elixir 后台服务后重试。",
                 },
@@ -111,11 +112,11 @@ impl Backend {
         if let Some(body) = body {
             request = request.json(&body);
         }
-        let response = request.send().await.map_err(|_| Error::Unavailable)?;
+        let response = request.send().await.map_err(|_| Error::RequestFailed)?;
         if response.status().is_success() {
-            return response.json().await.map_err(|_| Error::Unavailable);
+            return response.json().await.map_err(|_| Error::RequestFailed);
         }
-        let value = response.json().await.map_err(|_| Error::Unavailable)?;
+        let value = response.json().await.map_err(|_| Error::RequestFailed)?;
         Err(Error::Response(value))
     }
 

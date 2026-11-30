@@ -17,23 +17,72 @@ defmodule RedRed.Model do
   end
 
   def run_agent(config, input, locale) do
+    schema = config["outputSchema"]
+
+    with {:ok, validator} <- build_validator(schema),
+         {:ok, message} <- complete(config, messages(config, input, schema, locale), 90_000) do
+      agent_result(message, validator)
+    end
+    |> case do
+      {:ok, result} -> {:ok, result}
+      {:error, reason} -> {:error, explain(reason, locale)}
+    end
+  end
+
+  defp build_validator(nil), do: {:ok, nil}
+
+  defp build_validator(schema) do
+    case JSV.build(schema, atoms: false, warnings: :silence) do
+      {:ok, validator} -> {:ok, validator}
+      {:error, _} -> {:error, %{kind: "invalidSchema"}}
+    end
+  end
+
+  defp messages(config, input, schema, locale) do
+    schema_instruction =
+      if schema do
+        localized(
+          locale,
+          "Return only a JSON object conforming to this JSON Schema.",
+          "最终回复只返回符合以下 JSON Schema 的 JSON 对象。"
+        ) <> "\n" <> JSON.encode!(schema)
+      end
+
     system =
-      [config["role"], config["systemPrompt"]]
+      [config["role"], config["systemPrompt"], schema_instruction]
       |> Enum.filter(&(is_binary(&1) and String.trim(&1) != ""))
       |> Enum.join("\n\n")
 
     user = %{"role" => "user", "content" => input}
+    if system == "", do: [user], else: [%{"role" => "system", "content" => system}, user]
+  end
 
-    messages =
-      if system == "", do: [user], else: [%{"role" => "system", "content" => system}, user]
+  defp agent_result(%{"refusal" => refusal}, validator)
+       when not is_nil(refusal) and not is_nil(validator),
+       do: {:error, %{kind: "jsonRefusal"}}
 
-    with {:ok, message} <- complete(config, messages, 90_000),
-         {:ok, output} <- reply_text([message["content"]]) do
-      {:ok, output}
-    else
-      {:error, reason} -> {:error, explain(reason, locale)}
+  defp agent_result(message, validator) do
+    with {:ok, output} <- reply_text([message["content"]]),
+         {:ok, extra} <- structured_output(output, validator) do
+      {:ok, Map.merge(%{"output" => output, "skills" => [], "toolCalls" => []}, extra)}
     end
   end
+
+  defp structured_output(_output, nil), do: {:ok, %{}}
+
+  defp structured_output(output, validator) do
+    with {:ok, value} when is_map(value) <- JSON.decode(output),
+         true <- JSV.valid?(value, validator, cast: false) do
+      {:ok, %{"jsonOutput" => value}}
+    else
+      {:error, _} -> {:error, %{kind: "invalidJson"}}
+      {:ok, _} -> {:error, %{kind: "jsonObjectRequired"}}
+      false -> {:error, %{kind: "schemaMismatch"}}
+    end
+  end
+
+  defp localized("zh-CN", _en, zh), do: zh
+  defp localized(_locale, en, _zh), do: en
 
   defp reply_text(texts) do
     case Enum.find(texts, &(is_binary(&1) and String.trim(&1) != "")) do
@@ -165,10 +214,25 @@ defmodule RedRed.Model do
         "emptyResponse" ->
           {"The provider returned no model text.", "提供商未返回模型文本。"}
 
+        "invalidSchema" ->
+          {"The Agent's JSON Schema is invalid.", "Agent 的 JSON Schema 无效。"}
+
+        "jsonRefusal" ->
+          {"The model refused to return JSON output.", "模型拒绝生成 JSON 输出。"}
+
+        "invalidJson" ->
+          {"The model returned invalid JSON.", "模型输出的 JSON 无效。"}
+
+        "jsonObjectRequired" ->
+          {"The model output must be a JSON object.", "模型输出须为 JSON 对象。"}
+
+        "schemaMismatch" ->
+          {"The model output did not match the JSON Schema.", "模型输出不符合 JSON Schema。"}
+
         _ ->
           {"The model request failed. Check the provider settings.", "模型请求失败，请检查提供商配置。"}
       end
 
-    if locale == "zh-CN", do: zh, else: en
+    localized(locale, en, zh)
   end
 end
