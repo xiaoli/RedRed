@@ -120,7 +120,7 @@ impl Schedule {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunIdentity {
     pub id: String,

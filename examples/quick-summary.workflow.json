@@ -1,0 +1,42 @@
+{
+  "id": "quick-summary",
+  "version": "1.0",
+  "metadata": {
+    "name": "文本摘要",
+    "description": "用一个 Agent 概括短文。退出 RedRed 后，后台仍会继续，重新打开可在运行历史查看。",
+    "createdAt": "2026-11-30T00:00:00Z",
+    "updatedAt": "2026-11-30T00:00:00Z"
+  },
+  "nodes": [
+    {
+      "id": "source",
+      "type": "input",
+      "position": { "x": 40, "y": 100 },
+      "data": {
+        "label": "原文",
+        "defaultValue": "团队将于周五邀请五名用户试用。小林负责发送邀请，小周负责检查演示环境。反馈将在下周例会上汇总。"
+      }
+    },
+    {
+      "id": "summarize",
+      "type": "agent",
+      "position": { "x": 320, "y": 100 },
+      "data": {
+        "label": "提取要点",
+        "role": "文本编辑",
+        "modelId": "openai/gpt-4.1-mini",
+        "systemPrompt": "用一句中文概括原文，保留关键日期、人数和分工。"
+      }
+    },
+    {
+      "id": "summary",
+      "type": "output",
+      "position": { "x": 600, "y": 100 },
+      "data": { "label": "摘要" }
+    }
+  ],
+  "edges": [
+    { "id": "source-agent", "source": "source", "target": "summarize" },
+    { "id": "agent-summary", "source": "summarize", "target": "summary" }
+  ]
+}

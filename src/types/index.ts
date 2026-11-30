@@ -203,6 +203,7 @@ export interface WorkflowRun extends WorkflowRunSummary {
 export interface WorkflowRunHistory {
   runs: WorkflowRunSummary[];
   unreadable: number;
+  backgroundUnavailable?: boolean;
 }
 
 export type WorkflowProgress =

@@ -49,3 +49,20 @@ export const codeReviewEn = {
     'output-1': { label: 'Review report' },
   },
 };
+
+export const quickSummaryEn = {
+  name: 'Quick Summary',
+  description: 'Summarize a short text with one Agent. The background service keeps running when you quit RedRed. Open Run history to see the same run.',
+  nodes: {
+    source: {
+      label: 'Source text',
+      defaultValue: 'The team will invite five users to try the app on Friday. Lin will send the invitations and Zhou will check the demo environment. The team will review feedback at next week’s meeting.',
+    },
+    summarize: {
+      label: 'Summarize text',
+      role: 'Text editor',
+      systemPrompt: 'Summarize the source in one English sentence. Keep the key dates, quantities, and responsibilities.',
+    },
+    summary: { label: 'Summary' },
+  },
+};

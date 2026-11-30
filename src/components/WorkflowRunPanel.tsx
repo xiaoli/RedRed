@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Download, FolderOpen, Play, Square, X } from 'lucide-react';
 import { exportMeetingMinutes, importMeetingNotes } from '../lib/api';
 import { LocalizedError, asError, errorText, useListFormatter, useMessages } from '../lib/i18n';
-import { meetingExampleId } from '../lib/workflowExamples';
+import { meetingExampleId, quickSummaryExampleId } from '../lib/workflowExamples';
 import type { WorkflowRunOptions } from '../lib/workflowLinks';
 import type { useWorkflowRun } from '../hooks/useWorkflowRun';
 import { useSystemStore } from '../stores/useSystemStore';
@@ -50,6 +50,7 @@ export function WorkflowRunPanel({ workflow, execution, onClose, visible, fileBu
   ]));
   const running = run?.status === 'running';
   const meetingExample = !!example && workflow.id === meetingExampleId;
+  const backgroundExample = !!example && workflow.id === quickSummaryExampleId;
   const completedMinutes = meetingExample && run?.status === 'completed' && run.workflowId === workflow.id
     ? run.nodes.find((node) => node.nodeType === 'output' && node.status === 'completed')?.result?.output
     : undefined;
@@ -103,13 +104,13 @@ export function WorkflowRunPanel({ workflow, execution, onClose, visible, fileBu
   function runWorkflow() {
     setMinutesSaved(false);
     setMinutesError(null);
-    if (!modelOverride) return start(workflow, inputs, projectRun, projectId);
+    if (!modelOverride) return start(workflow, inputs, projectRun, projectId, backgroundExample);
     return start({
       ...workflow,
       nodes: workflow.nodes.map((node) => node.type === 'agent' && node.data.modelId !== modelOverride
         ? { ...node, data: { ...node.data, modelId: modelOverride, reasoningParams: undefined, temperature: undefined } }
         : node),
-    }, inputs, projectRun, projectId);
+    }, inputs, projectRun, projectId, backgroundExample);
   }
 
   return (

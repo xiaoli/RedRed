@@ -1,4 +1,5 @@
 mod agent;
+mod elixir_backend;
 mod history;
 mod knowledge;
 mod locale;
@@ -10,8 +11,11 @@ mod workflow_library;
 #[cfg(test)]
 mod tests;
 
+use elixir_backend::Backend;
 use locale::{message, Locale};
+use reqwest::Method;
 use serde::Serialize;
+use serde_json::{json, Value};
 use std::{
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
@@ -167,9 +171,46 @@ async fn execute_agent_node(
 
 #[tauri::command]
 async fn test_model_connection(
+    app: AppHandle,
     config: agent::ModelConnectionConfig,
-) -> Result<(), agent::ModelConnectionError> {
-    agent::test_model_connection(&config, agent::MODEL_CONNECTION_TIMEOUT).await
+) -> Result<(), Value> {
+    let directory = app_data_directory(&app).map_err(|_| json!({"kind": "unavailable"}))?;
+    let unavailable = || json!({"kind": "backgroundUnavailable"});
+    match Backend::discover(&Backend::directory(&directory)).map_err(|_| unavailable())? {
+        Some(backend) => backend
+            .request::<Value>(Method::POST, "/v1/model-connection", Some(json!(config)))
+            .await
+            .map(|_| ())
+            .map_err(|error| match error {
+                elixir_backend::Error::Response(value) if value.get("kind").is_some() => value,
+                _ => unavailable(),
+            }),
+        None => agent::test_model_connection(&config, agent::MODEL_CONNECTION_TIMEOUT)
+            .await
+            .map_err(|error| json!(error)),
+    }
+}
+
+#[tauri::command]
+async fn start_elixir_run(
+    app: AppHandle,
+    run: workflow::RunIdentity,
+    request: Value,
+    locale: Locale,
+) -> Result<workflow::WorkflowRun, String> {
+    if !elixir_backend::is_run_id(&run.id) {
+        return Err(locale.text("The run ID is invalid.", "运行 ID 无效").into());
+    }
+    let directory = Backend::directory(&app_data_directory(&app)?);
+    let backend = Backend::required(&directory).map_err(|error| error.message(locale))?;
+    backend
+        .request(
+            Method::POST,
+            "/v1/runs",
+            Some(json!({ "run": run, "request": request, "locale": locale })),
+        )
+        .await
+        .map_err(|error| error.message(locale))
 }
 
 #[tauri::command]
@@ -182,6 +223,9 @@ async fn execute_workflow(
     progress: Channel<WorkflowProgress>,
 ) -> Result<WorkflowExecution, String> {
     history::validate_id(&run.id, locale)?;
+    if elixir_backend::is_run_id(&run.id) {
+        return Err(locale.text("The run ID is invalid.", "运行 ID 无效").into());
+    }
     let directory = app_data_directory(&app)?;
     let guard = active
         .try_start(&run.id)
@@ -254,8 +298,21 @@ pub(crate) async fn execute_run(
 }
 
 #[tauri::command]
-fn cancel_workflow(active: State<'_, ActiveWorkflow>, run_id: String) -> bool {
-    active.cancel(&run_id)
+async fn cancel_workflow(
+    app: AppHandle,
+    active: State<'_, ActiveWorkflow>,
+    run_id: String,
+    locale: Locale,
+) -> Result<bool, String> {
+    if elixir_backend::is_run_id(&run_id) {
+        let directory = Backend::directory(&app_data_directory(&app)?);
+        let backend = Backend::required(&directory).map_err(|error| error.message(locale))?;
+        return backend
+            .request(Method::POST, &format!("/v1/runs/{run_id}/cancel"), None)
+            .await
+            .map_err(|error| error.message(locale));
+    }
+    Ok(active.cancel(&run_id))
 }
 
 #[tauri::command]
@@ -263,11 +320,35 @@ async fn list_workflow_runs(
     app: AppHandle,
     active: State<'_, ActiveWorkflow>,
 ) -> Result<history::RunHistory, String> {
-    let directory = app_data_directory(&app)?.join("runs");
+    let directory = app_data_directory(&app)?;
+    let backend_directory = Backend::directory(&directory);
     let active_id = active.id();
-    tokio::task::spawn_blocking(move || history::list(&directory, active_id.as_deref()))
-        .await
-        .map_err(|error| error.to_string())?
+    let mut history = tokio::task::spawn_blocking(move || {
+        history::list(&directory.join("runs"), active_id.as_deref())
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    let background = match Backend::discover(&backend_directory) {
+        Ok(Some(backend)) => backend
+            .request::<history::RunHistory>(Method::GET, "/v1/runs", None)
+            .await
+            .ok(),
+        Ok(None) => history::list(&backend_directory.join("runs"), None).ok(),
+        Err(_) => None,
+    };
+    if let Some(background) = background {
+        history.runs.extend(background.runs);
+        history.unreadable += background.unreadable;
+        history.runs.sort_unstable_by(|left, right| {
+            right
+                .started_at
+                .cmp(&left.started_at)
+                .then_with(|| right.id.cmp(&left.id))
+        });
+    } else {
+        history.background_unavailable = true;
+    }
+    Ok(history)
 }
 
 #[tauri::command]
@@ -277,7 +358,20 @@ async fn get_workflow_run(
     run_id: String,
     locale: Locale,
 ) -> Result<workflow::WorkflowRun, String> {
-    let directory = app_data_directory(&app)?.join("runs");
+    let dir = app_data_directory(&app)?;
+    let mut directory = dir.join("runs");
+    if elixir_backend::is_run_id(&run_id) {
+        let backend_directory = Backend::directory(&dir);
+        if let Some(backend) =
+            Backend::discover(&backend_directory).map_err(|error| error.message(locale))?
+        {
+            return backend
+                .request(Method::GET, &format!("/v1/runs/{run_id}"), None)
+                .await
+                .map_err(|error| error.message(locale));
+        }
+        directory = backend_directory.join("runs");
+    }
     let active_id = active.id();
     tokio::task::spawn_blocking(move || {
         history::read(&directory, &run_id, active_id.as_deref(), locale)
@@ -287,12 +381,21 @@ async fn get_workflow_run(
 }
 
 #[tauri::command]
-fn delete_workflow_run(
+async fn delete_workflow_run(
     app: AppHandle,
     active: State<'_, ActiveWorkflow>,
     run_id: String,
     locale: Locale,
 ) -> Result<(), String> {
+    if elixir_backend::is_run_id(&run_id) {
+        let directory = Backend::directory(&app_data_directory(&app)?);
+        let backend = Backend::required(&directory).map_err(|error| error.message(locale))?;
+        return backend
+            .request::<Value>(Method::DELETE, &format!("/v1/runs/{run_id}"), None)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.message(locale));
+    }
     let current = active.0.lock().unwrap();
     if current.as_ref().is_some_and(|run| run.id == run_id) {
         return Err(locale
@@ -648,6 +751,7 @@ pub fn run() {
             validate_agent_output_schema,
             execute_agent_node,
             test_model_connection,
+            start_elixir_run,
             execute_workflow,
             cancel_workflow,
             list_workflow_runs,

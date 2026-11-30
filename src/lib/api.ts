@@ -106,7 +106,19 @@ export function executeWorkflow(
 }
 
 export function cancelWorkflow(runId: string) {
-  return invoke<boolean>('cancel_workflow', { runId });
+  return invoke<boolean>('cancel_workflow', { runId, locale: getLocale() });
+}
+
+export function startElixirWorkflow(runId: string, workflow: Workflow, inputs: Record<string, string>) {
+  return invoke<WorkflowRun>('start_elixir_run', {
+    run: { id: runId, workflowId: workflow.id, workflowName: workflow.metadata.name },
+    request: createWorkflowRunRequest(workflow, inputs),
+    locale: getLocale(),
+  });
+}
+
+export function isElixirRunId(runId: string) {
+  return runId.startsWith('run-elixir-');
 }
 
 export function listWorkflowRuns() {

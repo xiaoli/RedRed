@@ -22,7 +22,7 @@ const TOOL_LIMIT: usize = 32;
 const MCP_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const MODEL_CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ModelConnectionConfig {
     pub(crate) model_id: String,

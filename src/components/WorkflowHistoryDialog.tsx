@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { Trash2, X } from 'lucide-react';
-import { deleteWorkflowRun, getWorkflowRun, listWorkflowRuns } from '../lib/api';
+import { Square, Trash2, X } from 'lucide-react';
+import { cancelWorkflow, deleteWorkflowRun, getWorkflowRun, isElixirRunId, listWorkflowRuns } from '../lib/api';
 import { asError, errorText, useLocaleStore, useMessages, type Locale } from '../lib/i18n';
 import type { WorkflowRun, WorkflowRunHistory } from '../types';
 import { LanguageSelect } from './LanguageSelect';
@@ -23,11 +23,25 @@ function RunDetail({ id, liveRun }: { id: string; liveRun: WorkflowRun | null })
   useEffect(() => {
     if (liveRun) return;
     let current = true;
-    void getWorkflowRun(id).then(
-      (result) => { if (current) setSaved(result); },
-      (problem) => { if (current) setError(asError(problem)); },
-    );
-    return () => { current = false; };
+    let timer: number | undefined;
+    async function read() {
+      try {
+        const result = await getWorkflowRun(id);
+        if (!current) return;
+        setSaved(result);
+        setError(null);
+        if (result.status !== 'running') return;
+      } catch (problem) {
+        if (!current) return;
+        setError(asError(problem));
+      }
+      if (isElixirRunId(id)) timer = window.setTimeout(() => void read(), 750);
+    }
+    void read();
+    return () => {
+      current = false;
+      window.clearTimeout(timer);
+    };
   }, [id, liveRun]);
 
   const run = liveRun ?? saved;
@@ -43,6 +57,7 @@ function RunDetail({ id, liveRun }: { id: string; liveRun: WorkflowRun | null })
               : messages.history.manualTrigger}
           </p>
         </header>
+        {error && !liveRun && <p role="alert" className="text-sm text-red-800">{messages.history.detailError(errorText(error, messages))}</p>}
         <WorkflowRunResults key={run.id} run={run} />
       </div>
     );
@@ -60,8 +75,10 @@ export function WorkflowHistoryDialog({ liveRun, onClose }: { liveRun: WorkflowR
   const [history, setHistory] = useState<WorkflowRunHistory | null>(null);
   const [listError, setListError] = useState<Error | null>(null);
   const [deleteError, setDeleteError] = useState<Error | null>(null);
+  const [cancelError, setCancelError] = useState<Error | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [refreshKey, setRefreshKey] = useState(0);
 
@@ -88,21 +105,46 @@ export function WorkflowHistoryDialog({ liveRun, onClose }: { liveRun: WorkflowR
   useEffect(() => {
     if (deleting) return;
     let current = true;
-    void listWorkflowRuns().then(
-      (result) => {
+    let timer: number | undefined;
+    async function read() {
+      try {
+        const result = await listWorkflowRuns();
         if (!current) return;
         setListError(null);
         setHistory(result);
-      },
-      (problem) => { if (current) setListError(asError(problem)); },
-    );
-    return () => { current = false; };
+        if (!result.backgroundUnavailable && !result.runs.some((run) => isElixirRunId(run.id) && run.status === 'running')) return;
+      } catch (problem) {
+        if (!current) return;
+        setListError(asError(problem));
+        return;
+      }
+      timer = window.setTimeout(() => void read(), 750);
+    }
+    void read();
+    return () => {
+      current = false;
+      window.clearTimeout(timer);
+    };
   }, [deleting, liveRun?.id, liveRun?.status, refreshKey]);
 
   const selected = history?.runs.find((run) => run.id === selectedId) ?? history?.runs[0];
   const id = selected?.id;
   const selectedLiveRun = liveRun?.id === id ? liveRun : null;
   const running = (selectedLiveRun?.status ?? selected?.status) === 'running';
+
+  async function cancelBackground() {
+    if (!id || !running || cancelling) return;
+    setCancelling(true);
+    setCancelError(null);
+    try {
+      await cancelWorkflow(id);
+      setRefreshKey((value) => value + 1);
+    } catch (problem) {
+      setCancelError(asError(problem));
+    } finally {
+      setCancelling(false);
+    }
+  }
 
   async function remove() {
     if (!id || running || deleting) return;
@@ -137,9 +179,12 @@ export function WorkflowHistoryDialog({ liveRun, onClose }: { liveRun: WorkflowR
             </button>
           </div>
         </header>
-        {(listError || deleteError) && <p role="alert" className="break-words px-5 py-4 text-sm text-red-800">
-          {listError ? text.listError(errorText(listError, messages)) : deleteError && text.deleteError(errorText(deleteError, messages))}
+        {(listError || deleteError || cancelError) && <p role="alert" className="break-words px-5 py-4 text-sm text-red-800">
+          {listError ? text.listError(errorText(listError, messages)) : deleteError ? text.deleteError(errorText(deleteError, messages)) : cancelError && messages.run.cancelError(errorText(cancelError, messages))}
         </p>}
+        {history?.backgroundUnavailable && (
+          <p role="status" className="border-b border-amber-100 bg-amber-50 px-5 py-2 text-sm text-amber-900">{text.backgroundUnavailable}</p>
+        )}
         {!history && !listError && <p role="status" className="px-5 py-4 text-sm text-slate-600">{text.loading}</p>}
         {!!history?.unreadable && (
           <p role="status" className="border-b border-amber-100 bg-amber-50 px-5 py-2 text-sm text-amber-900">
@@ -155,7 +200,7 @@ export function WorkflowHistoryDialog({ liveRun, onClose }: { liveRun: WorkflowR
                   <button
                     type="button"
                     aria-current={id === item.id}
-                    onClick={() => { setSelectedId(item.id); setConfirmDelete(false); setDeleteError(null); }}
+                    onClick={() => { setSelectedId(item.id); setConfirmDelete(false); setDeleteError(null); setCancelError(null); }}
                     disabled={deleting}
                     className={'block w-full rounded-lg border px-3 py-2.5 text-left ' + (id === item.id
                       ? 'border-blue-200 bg-white shadow-sm' : 'border-transparent hover:bg-slate-100')}
@@ -176,6 +221,13 @@ export function WorkflowHistoryDialog({ liveRun, onClose }: { liveRun: WorkflowR
               <div className="min-h-0 flex-1 overflow-y-auto p-5">
                 {id && <RunDetail key={id} id={id} liveRun={selectedLiveRun} />}
               </div>
+              {id && running && isElixirRunId(id) && (
+                <footer className="flex justify-end border-t border-slate-200 px-5 py-3">
+                  <button type="button" onClick={() => void cancelBackground()} disabled={cancelling} className="flex items-center gap-1.5 text-sm text-slate-700 hover:text-slate-900 disabled:opacity-50">
+                    <Square aria-hidden="true" className="h-4 w-4" /> {cancelling ? messages.run.cancelling : messages.run.cancel}
+                  </button>
+                </footer>
+              )}
               {id && !running && (
                 <footer className="flex items-center justify-end gap-3 border-t border-slate-200 px-5 py-3">
                   {confirmDelete ? (

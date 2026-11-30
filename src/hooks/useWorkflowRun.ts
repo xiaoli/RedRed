@@ -1,5 +1,5 @@
-import { useRef, useState } from 'react';
-import { cancelWorkflow, executeWorkflow } from '../lib/api';
+import { useEffect, useRef, useState } from 'react';
+import { cancelWorkflow, executeWorkflow, getWorkflowRun, startElixirWorkflow } from '../lib/api';
 import { LocalizedError, asError, errorText } from '../lib/i18n';
 import { createId } from '../lib/workflowFile';
 import type { WorkflowRunOptions } from '../lib/workflowLinks';
@@ -12,12 +12,50 @@ export function useWorkflowRun() {
   const [historyError, setHistoryError] = useState<string | null>(null);
   const [canCancel, setCanCancel] = useState(false);
   const [cancelling, setCancelling] = useState(false);
+  const [backgroundId, setBackgroundId] = useState<string | null>(null);
+  const [refreshError, setRefreshError] = useState<Error | null>(null);
 
-  async function start(workflow: Workflow, inputs: Record<string, string>, options?: WorkflowRunOptions, projectId?: string) {
+  useEffect(() => {
+    if (!backgroundId) return;
+    let current = true;
+    let timer: number | undefined;
+
+    async function refresh(id: string) {
+      try {
+        const snapshot = await getWorkflowRun(id);
+        if (!current) return;
+        setRun(snapshot);
+        setRefreshError(null);
+        if (snapshot.status !== 'running') {
+          activeId.current = null;
+          setCanCancel(false);
+          setCancelling(false);
+          setError(null);
+          setBackgroundId(null);
+          return;
+        }
+      } catch (problem) {
+        if (!current) return;
+        const error = asError(problem);
+        setRefreshError(new LocalizedError((messages) => messages.run.refreshError(errorText(error, messages))));
+      }
+      timer = window.setTimeout(() => void refresh(id), 750);
+    }
+
+    void refresh(backgroundId);
+    return () => {
+      current = false;
+      window.clearTimeout(timer);
+    };
+  }, [backgroundId]);
+
+  async function start(workflow: Workflow, inputs: Record<string, string>, options?: WorkflowRunOptions, projectId?: string, background = false) {
     if (activeId.current) return;
-    const id = createId('run');
+    const id = createId(background ? 'run-elixir' : 'run');
+    let watching = false;
     activeId.current = id;
     setError(null);
+    setRefreshError(null);
     setHistoryError(null);
     setRun({
       id,
@@ -40,6 +78,16 @@ export function useWorkflowRun() {
       error: null,
     });
     try {
+      if (background) {
+        const snapshot = await startElixirWorkflow(id, workflow, inputs);
+        setRun(snapshot);
+        if (snapshot.status === 'running') {
+          watching = true;
+          setCanCancel(true);
+          setBackgroundId(id);
+        }
+        return;
+      }
       const result = await executeWorkflow(id, workflow, inputs, (update) => {
         if (activeId.current !== update.runId) return;
         if (update.type === 'started') setCanCancel(true);
@@ -57,9 +105,11 @@ export function useWorkflowRun() {
       const error = asError(problem);
       setError(new LocalizedError((messages) => messages.run.startError(errorText(error, messages))));
     } finally {
-      activeId.current = null;
-      setCanCancel(false);
-      setCancelling(false);
+      if (!watching) {
+        activeId.current = null;
+        setCanCancel(false);
+        setCancelling(false);
+      }
     }
   }
 
@@ -82,8 +132,9 @@ export function useWorkflowRun() {
     if (activeId.current) return;
     setRun(null);
     setError(null);
+    setRefreshError(null);
     setHistoryError(null);
   }
 
-  return { run, error, historyError, canCancel, cancelling, start, cancel, reset, isActive: () => activeId.current !== null };
+  return { run, error: error ?? refreshError, historyError, canCancel, cancelling, start, cancel, reset, isActive: () => activeId.current !== null };
 }

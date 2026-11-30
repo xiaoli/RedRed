@@ -216,6 +216,7 @@ export const zhCN: typeof en = {
     startError: (details) => `无法开始运行。${details}`,
     cancelError: (details) => `无法取消运行。${details}`,
     saveHistoryError: (details) => `无法保存运行记录。${details}`,
+    refreshError: (details) => `无法刷新运行进度，正在重试。${details}`,
     results: '节点执行结果',
     progress: '工作流完成进度',
     progressCount: (completed, total, skipped) =>
@@ -234,6 +235,7 @@ export const zhCN: typeof en = {
     testError: (details) => `无法测试节点。${details}`,
   },
   history: {
+    backgroundUnavailable: '正在等待 Elixir 后台服务重新连接。',
     title: '运行历史',
     close: '关闭运行历史',
     runs: '运行记录',
@@ -280,6 +282,7 @@ export const zhCN: typeof en = {
     connectionSuccess: '连接成功，模型已返回响应。',
     saveAndTryExample: '保存并试跑示例',
     connectionErrors: {
+      backgroundUnavailable: '请启动 RedRed 的 Elixir 后台服务后重新测试连接。',
       missingModel: '请先填写模型 ID，再测试连接。',
       invalidBaseUrl: '请输入有效的 HTTP 或 HTTPS 基础 URL。',
       invalidApiKey: 'API 密钥包含无效字符。',

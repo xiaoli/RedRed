@@ -33,6 +33,6 @@ RedRed 默认使用英文。通过顶部工具栏的语言菜单即可切换为�
 
 ## 参与开发
 
-界面使用 React、TypeScript 和 React Flow，桌面应用和执行器使用 Tauri 与 Rust。参见 [贡献指南](CONTRIBUTING.md) 和 [路线图](TODO.md)。
+界面使用 React、TypeScript 和 React Flow，桌面应用使用 Tauri 与 Rust。「文本摘要」示例由独立的 Elixir 服务执行。参见 [后台试跑指南](RUN_LOCALLY.md#试跑-elixir-后台)、[贡献指南](CONTRIBUTING.md) 和 [路线图](TODO.md)。
 
 RedRed 采用 [MIT 许可证](LICENSE)。React Flow 的致谢和许可见 [第三方声明](THIRD_PARTY_NOTICES.txt)，应用内也可在「系统设置 → 关于」查看。

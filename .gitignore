@@ -25,3 +25,9 @@ dist-ssr
 
 # Tauri
 src-tauri/target
+
+# Elixir
+/backend/_build/
+/backend/deps/
+/backend/erl_crash.dump
+/backend/tmp/

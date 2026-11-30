@@ -2,26 +2,36 @@ use crate::{
     locale::Locale,
     workflow::{RunStatus, RunSummary, WorkflowRun},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
     io::{self, BufReader, BufWriter, ErrorKind, Write},
     path::{Path, PathBuf},
 };
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 pub struct RunHistory {
     pub runs: Vec<RunSummary>,
     pub unreadable: usize,
+    #[serde(
+        default,
+        rename = "backgroundUnavailable",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub background_unavailable: bool,
 }
 
 pub fn validate_id(id: &str, locale: Locale) -> Result<(), String> {
-    if id.strip_prefix("run-").is_some_and(|suffix| {
-        suffix.len() == 32
-            && suffix
-                .bytes()
-                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-    }) {
+    if id
+        .strip_prefix("run-elixir-")
+        .or_else(|| id.strip_prefix("run-"))
+        .is_some_and(|suffix| {
+            suffix.len() == 32
+                && suffix
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        })
+    {
         Ok(())
     } else {
         Err(locale.text("The run ID is invalid.", "运行 ID 无效").into())
@@ -58,6 +68,7 @@ pub fn list(directory: &Path, active_id: Option<&str>) -> Result<RunHistory, Str
     let mut history = RunHistory {
         runs: Vec::new(),
         unreadable: 0,
+        background_unavailable: false,
     };
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,

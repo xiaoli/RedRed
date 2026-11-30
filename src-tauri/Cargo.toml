@@ -17,6 +17,8 @@ serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 futures-util = "0.3"
+getrandom = "0.4"
+hmac = "0.12"
 reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls"] }
 rmcp = { version = "3.12", default-features = false, features = ["client", "reqwest-native-tls", "transport-streamable-http-client-reqwest"] }
 jsonschema = { version = "0.63", default-features = false }
