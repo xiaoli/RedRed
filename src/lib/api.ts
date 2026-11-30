@@ -21,6 +21,7 @@ function agentConfig(data: AgentNodeData, allowUnavailableModel = false) {
     systemPrompt: data.systemPrompt,
     outputSchema: data.outputSchema,
     pluginIds: data.pluginIds ?? [],
+    knowledgeIds: data.knowledgeIds ?? [],
     apiKey: provider?.apiKey.trim() ?? '',
     baseUrl: provider?.baseURL?.trim() || undefined,
     temperature: reasoning?.type === 'temperature' ? reasoning.value : reasoning ? undefined : data.temperature,
@@ -65,8 +66,8 @@ export function validateAgentOutputSchema(schema: Record<string, unknown>) {
   return invoke<void>('validate_agent_output_schema', { schema, locale: getLocale() });
 }
 
-export function executeAgent(data: AgentNodeData, userMessage: string) {
-  return invoke<AgentResult>('execute_agent_node', { config: agentConfig(data), userMessage, locale: getLocale() });
+export function executeAgent(data: AgentNodeData, userMessage: string, projectId: string) {
+  return invoke<AgentResult>('execute_agent_node', { config: agentConfig(data), userMessage, projectId, locale: getLocale() });
 }
 
 export function testModelConnection(config: { modelId: string; apiKey: string; baseUrl?: string }) {
@@ -94,10 +95,11 @@ export function executeWorkflow(
   inputs: Record<string, string>,
   onProgress: (progress: WorkflowProgress) => void,
   options?: WorkflowRunOptions,
+  projectId?: string,
 ) {
   return invoke<WorkflowExecution>('execute_workflow', {
     run: { id: runId, workflowId: workflow.id, workflowName: workflow.metadata.name },
-    request: createWorkflowRunRequest(workflow, inputs, options),
+    request: { ...createWorkflowRunRequest(workflow, inputs, options), projectId },
     locale: getLocale(),
     progress: new Channel(onProgress),
   });

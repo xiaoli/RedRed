@@ -1,16 +1,23 @@
 import { useState } from 'react';
-import { X } from 'lucide-react';
+import { BookOpen, X } from 'lucide-react';
 import { validateAgentOutputSchema } from '../lib/api';
 import { LocalizedError, asError, errorText, useMessages } from '../lib/i18n';
+import { maxAgentKnowledgeBytes } from '../lib/knowledge';
 import { useSystemStore } from '../stores/useSystemStore';
 import { ReasoningParamsEditor } from './ReasoningParamsEditor';
 import { getModelReasoningType, getDefaultReasoningParams } from '../utils/modelConfig';
-import type { AgentNodeData, PluginSummary, ReasoningParams } from '../types';
+import type { AgentNodeData, KnowledgeDocument, PluginSummary, ReasoningParams } from '../types';
 
 interface NodePropertiesPanelProps {
   nodeData: AgentNodeData;
   plugins: PluginSummary[] | null;
   pluginError: Error | null;
+  knowledge?: {
+    projectId: string;
+    documents: KnowledgeDocument[] | null;
+    error: Error | null;
+    onOpen: () => void;
+  };
   readOnly?: boolean;
   onClose: () => void;
   onSave: (data: AgentNodeData) => void;
@@ -24,6 +31,7 @@ export function NodePropertiesPanel({
   nodeData,
   plugins,
   pluginError,
+  knowledge,
   readOnly = false,
   onClose,
   onSave,
@@ -66,6 +74,17 @@ export function NodePropertiesPanel({
       : getDefaultReasoningParams(currentReasoningType));
   const enabled = formData.pluginIds ?? [];
   const missing = plugins ? enabled.filter((id) => !plugins.some((plugin) => plugin.id === id)) : [];
+  const knowledgeText = messages.knowledge;
+  const knowledgeIds = formData.knowledgeIds ?? [];
+  const documents = knowledge?.documents;
+  const unavailable = documents ? knowledgeIds.filter((id) => !documents.some((doc) => doc.id === id)) : [];
+  const selectedBytes = documents?.reduce((total, doc) => total + (knowledgeIds.includes(doc.id) ? doc.bytes : 0), 0) ?? 0;
+
+  function toggleDocument(id: string, checked: boolean) {
+    const knowledgeIds = checked ? [...(formData.knowledgeIds ?? []), id]
+      : formData.knowledgeIds?.filter((selectedId) => selectedId !== id);
+    setFormData({ ...formData, knowledgeIds });
+  }
 
   const togglePlugin = (id: string, checked: boolean) => {
     const next = checked ? [...enabled, id] : enabled.filter((value) => value !== id);
@@ -274,6 +293,37 @@ export function NodePropertiesPanel({
             </label>
           ))}
         </fieldset>
+
+        {knowledge && <fieldset className="space-y-2 border-t border-gray-200 pt-3">
+          <legend className="pr-2 text-sm font-medium text-gray-700">{knowledgeText.agentTitle}</legend>
+          <button type="button" onClick={knowledge.onOpen} className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 px-2.5 py-1.5 text-sm text-slate-700 hover:bg-slate-50">
+            <BookOpen aria-hidden="true" className="h-4 w-4" /> {knowledgeText.title}
+          </button>
+          {knowledge.error && <p role="alert" className="break-words text-sm text-red-700">{errorText(knowledge.error, messages)}</p>}
+          {!documents && !knowledge.error && <p role="status" className="text-sm text-slate-500">{knowledgeText.loading}</p>}
+          {documents?.length === 0 && <p className="text-sm text-slate-500">{knowledgeText.empty}</p>}
+          {!!documents?.length && <p className="text-xs text-slate-600">{knowledgeText.agentLimit}</p>}
+          {documents?.map((doc) => {
+            const checked = knowledgeIds.includes(doc.id);
+            return (
+              <label key={doc.id} className="flex items-start gap-2 rounded-md border border-slate-200 p-2.5 text-sm text-slate-800">
+                <input type="checkbox" checked={checked} disabled={!checked && selectedBytes + doc.bytes > maxAgentKnowledgeBytes}
+                  onChange={(event) => toggleDocument(doc.id, event.target.checked)} className="mt-1 accent-blue-600" />
+                <span className="min-w-0 break-words">
+                  <span className="block font-medium">{doc.name}</span>
+                  {doc.ownerProjectId !== knowledge.projectId && <span className="block text-xs text-slate-600">{knowledgeText.shared}</span>}
+                </span>
+              </label>
+            );
+          })}
+          {!!unavailable.length && <p className="text-xs text-amber-900">{knowledgeText.unavailableHint}</p>}
+          {unavailable.map((id) => (
+            <label key={id} className="flex items-center gap-2 rounded-md border border-amber-200 bg-amber-50 p-2.5 text-sm text-amber-900">
+              <input type="checkbox" checked onChange={() => toggleDocument(id, false)} className="accent-blue-600" /> {knowledgeText.unavailable}
+            </label>
+          ))}
+          {!!knowledgeIds.length && <p className="text-xs text-slate-600">{knowledgeText.modelUse}</p>}
+        </fieldset>}
 
         {saveError && <p id="agent-save-error" role="alert" className="break-words text-sm text-red-700">{errorText(saveError, messages)}</p>}
         {!readOnly && <div className="flex gap-2 pt-4 border-t border-gray-200">

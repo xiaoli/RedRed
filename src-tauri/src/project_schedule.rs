@@ -81,7 +81,7 @@ pub(crate) async fn sync_project_schedules(
         }
     }
     let mut plans = HashMap::new();
-    for plan in schedules {
+    for mut plan in schedules {
         parse_daily_time(&plan.daily_at).map_err(|_| {
             plan.locale
                 .text("The daily run time is invalid.", "每日运行时间无效。")
@@ -90,6 +90,7 @@ pub(crate) async fn sync_project_schedules(
         if plan.project_id.trim().is_empty() || plan.request.nodes.is_empty() {
             continue;
         }
+        plan.request.project_id = Some(plan.project_id.clone());
         plans.insert(plan.project_id.clone(), plan);
     }
 

@@ -8,10 +8,11 @@ import { LanguageSelect } from './LanguageSelect';
 
 interface AgentTesterProps {
   nodeData: AgentNodeData;
+  projectId: string;
   onClose: () => void;
 }
 
-export function AgentTester({ nodeData, onClose }: AgentTesterProps) {
+export function AgentTester({ nodeData, projectId, onClose }: AgentTesterProps) {
   const messages = useMessages();
   const { node, run } = messages;
   const list = useListFormatter();
@@ -25,7 +26,7 @@ export function AgentTester({ nodeData, onClose }: AgentTesterProps) {
     setError(null);
     setResult(null);
     try {
-      setResult(await executeAgent(nodeData, message));
+      setResult(await executeAgent(nodeData, message, projectId));
     } catch (problem) {
       setError(asError(problem));
     } finally {
@@ -52,6 +53,7 @@ export function AgentTester({ nodeData, onClose }: AgentTesterProps) {
           {nodeData.pluginIds && nodeData.pluginIds.length > 0 && (
             <p className="break-words text-sm text-gray-600">{run.enabledPlugins(list.format(nodeData.pluginIds))}</p>
           )}
+          {!!nodeData.knowledgeIds?.length && <p className="text-sm text-slate-600">{messages.knowledge.modelUse}</p>}
           <label htmlFor="test-input" className="block text-sm font-medium text-gray-700">{run.testMessage}</label>
           <textarea
             id="test-input"

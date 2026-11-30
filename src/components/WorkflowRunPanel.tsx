@@ -17,6 +17,7 @@ interface WorkflowRunPanelProps {
   fileBusy: boolean;
   onFileBusyChange: (busy: boolean) => void;
   projectRun?: WorkflowRunOptions;
+  projectId?: string;
   projectWorkflowNames?: Record<string, string>;
   example?: {
     modelId: string;
@@ -28,7 +29,7 @@ interface WorkflowRunPanelProps {
   };
 }
 
-export function WorkflowRunPanel({ workflow, execution, onClose, visible, fileBusy, onFileBusyChange, projectRun, projectWorkflowNames, example }: WorkflowRunPanelProps) {
+export function WorkflowRunPanel({ workflow, execution, onClose, visible, fileBusy, onFileBusyChange, projectRun, projectId, projectWorkflowNames, example }: WorkflowRunPanelProps) {
   const messages = useMessages();
   const { run: text, common } = messages;
   const list = useListFormatter();
@@ -102,13 +103,13 @@ export function WorkflowRunPanel({ workflow, execution, onClose, visible, fileBu
   function runWorkflow() {
     setMinutesSaved(false);
     setMinutesError(null);
-    if (!modelOverride) return start(workflow, inputs, projectRun);
+    if (!modelOverride) return start(workflow, inputs, projectRun, projectId);
     return start({
       ...workflow,
       nodes: workflow.nodes.map((node) => node.type === 'agent' && node.data.modelId !== modelOverride
         ? { ...node, data: { ...node.data, modelId: modelOverride, reasoningParams: undefined, temperature: undefined } }
         : node),
-    }, inputs);
+    }, inputs, projectRun, projectId);
   }
 
   return (

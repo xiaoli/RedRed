@@ -1,10 +1,10 @@
 use crate::{
     agent::{self, ModelConnectionConfig, ModelConnectionError},
-    history,
+    history, knowledge,
     locale::Locale,
-    plugins, read_meeting_notes,
+    plugins, read_meeting_notes, read_text_file,
     workflow::{self, NodeRun, NodeStatus, RunIdentity, RunStatus, WorkflowRun},
-    write_export, MEETING_NOTES_MAX_BYTES,
+    workflow_library, write_export, MEETING_NOTES_MAX_BYTES,
 };
 use axum::{
     extract::{Path as RoutePath, State},
@@ -340,9 +340,10 @@ async fn model_connection_checks_chat_completions_and_reports_actionable_errors(
 }
 
 fn test_plugins(directory: &Path, url: &str) {
+    let directory = directory.join("plugins");
     let skill_package =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/plugins/code-review");
-    plugins::install(directory, &skill_package, Locale::En).unwrap();
+    plugins::install(&directory, &skill_package, Locale::En).unwrap();
     for server in ["left", "right"] {
         let package = tempfile::tempdir().unwrap();
         fs::write(
@@ -366,7 +367,7 @@ fn test_plugins(directory: &Path, url: &str) {
             .to_string(),
         )
         .unwrap();
-        plugins::install(directory, package.path(), Locale::En).unwrap();
+        plugins::install(&directory, package.path(), Locale::En).unwrap();
     }
 }
 
@@ -431,7 +432,12 @@ async fn workflow_routes_same_named_tools_and_keeps_plugins_per_agent() {
     let services = MockServices::start().await;
     let directory = tempfile::tempdir().unwrap();
     test_plugins(directory.path(), &services.url);
-    assert_eq!(plugins::list(directory.path()).unwrap().len(), 3);
+    assert_eq!(
+        plugins::list(&directory.path().join("plugins"))
+            .unwrap()
+            .len(),
+        3
+    );
     let report = run_request(example_request(&services.url, "source"), directory.path()).await;
     let report = serde_json::to_value(report).unwrap();
     assert_eq!(report["status"], "completed", "{report}");
@@ -483,6 +489,78 @@ async fn workflow_routes_same_named_tools_and_keeps_plugins_per_agent() {
 }
 
 #[tokio::test]
+async fn workflow_sends_only_selected_project_knowledge_to_the_agent_model() {
+    let services = MockServices::start().await;
+    let directory = tempfile::tempdir().unwrap();
+    workflow_library::edit_knowledge(directory.path(), Locale::En, |catalog, projects| {
+        assert!(projects.contains("personal"));
+        catalog.import(
+            "personal".into(),
+            "doc-1".into(),
+            "Research notes".into(),
+            "Project-only context".into(),
+            Locale::En,
+        )
+    })
+    .unwrap();
+
+    let mut request = json!({
+        "projectId": "personal",
+        "nodes": [agent_node("reader", "echo", &services.url)],
+        "edges": [],
+    });
+    request["nodes"][0]["data"]["knowledgeIds"] = json!(["doc-1"]);
+    let report = run_request_in_locale(request, directory.path(), Locale::En).await;
+    assert_eq!(
+        report.summary.status,
+        RunStatus::Completed,
+        "{}",
+        serde_json::to_string(&report).unwrap()
+    );
+    let model_requests = services.requests.model.lock().unwrap();
+    let content = model_requests[0]["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    let payload: Value = serde_json::from_str(content).unwrap();
+    assert_eq!(payload["references"][0]["name"], "Research notes");
+    assert_eq!(payload["references"][0]["content"], "Project-only context");
+}
+
+#[tokio::test]
+async fn workflow_rejects_unshared_project_knowledge_before_model_requests() {
+    let services = MockServices::start().await;
+    let directory = tempfile::tempdir().unwrap();
+    workflow_library::edit_knowledge(directory.path(), Locale::En, |catalog, _| {
+        catalog.import(
+            "personal".into(),
+            "doc-1".into(),
+            "Research notes".into(),
+            "Project-only context".into(),
+            Locale::En,
+        )
+    })
+    .unwrap();
+
+    let mut request = json!({
+        "projectId": "project-b",
+        "nodes": [agent_node("reader", "echo", &services.url)],
+        "edges": [],
+    });
+    request["nodes"][0]["data"]["knowledgeIds"] = json!(["doc-1"]);
+    let report = run_request_in_locale(request, directory.path(), Locale::En).await;
+    assert_eq!(report.summary.status, RunStatus::Failed);
+    assert!(report
+        .error
+        .unwrap()
+        .contains("unavailable in this project"));
+    assert!(services.requests.model.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn invalid_tool_arguments_stop_the_batch_before_any_call() {
     let services = MockServices::start().await;
     let directory = tempfile::tempdir().unwrap();
@@ -527,7 +605,7 @@ async fn workflow_rejects_cycles_and_uninstalled_plugins_before_model_requests()
 
     request["edges"].as_array_mut().unwrap().pop();
     test_plugins(directory.path(), &services.url);
-    plugins::uninstall(directory.path(), "code-review", Locale::En).unwrap();
+    plugins::uninstall(&directory.path().join("plugins"), "code-review", Locale::En).unwrap();
     let result = run_request(request, directory.path()).await;
     assert_eq!(result.summary.status, RunStatus::Failed);
     assert!(result.error.unwrap().contains("code-review"));
@@ -580,7 +658,7 @@ fn start_run(
         }
         workflow::execute(
             &request,
-            &directory.join("plugins"),
+            &directory,
             &mut run,
             &cancellation,
             Locale::En,
@@ -875,7 +953,7 @@ async fn meeting_notes_accept_utf8_text_and_reject_unusable_files() {
 
     for (content, message) in [
         (&b" \n\t"[..], "The selected file is empty."),
-        (&[0xff][..], "Save the notes as UTF-8 text and try again."),
+        (&[0xff][..], "Save the file as UTF-8 text and try again."),
     ] {
         fs::write(&notes, content).unwrap();
         assert_eq!(
@@ -892,7 +970,7 @@ async fn meeting_notes_accept_utf8_text_and_reject_unusable_files() {
         .set_len(MEETING_NOTES_MAX_BYTES + 1)
         .unwrap();
     assert_eq!(
-        read_meeting_notes(notes, Locale::ZhCn)
+        read_meeting_notes(notes.clone(), Locale::ZhCn)
             .await
             .err()
             .as_deref(),
@@ -907,6 +985,18 @@ async fn meeting_notes_accept_utf8_text_and_reject_unusable_files() {
             .err()
             .as_deref(),
         Some("Choose a .txt or .md file.")
+    );
+
+    fs::File::create(&notes)
+        .unwrap()
+        .set_len(knowledge::MAX_FILE_BYTES + 1)
+        .unwrap();
+    assert_eq!(
+        read_text_file(notes, knowledge::MAX_FILE_BYTES, Locale::En)
+            .await
+            .err()
+            .as_deref(),
+        Some("Choose a file no larger than 16 KiB.")
     );
 }
 

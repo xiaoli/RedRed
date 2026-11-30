@@ -79,6 +79,7 @@ export type AgentNodeData = {
   temperature?: number;
 
   pluginIds?: string[];
+  knowledgeIds?: string[];
   outputSchema?: Record<string, unknown>;
 };
 
@@ -152,6 +153,14 @@ export interface PluginSummary {
   skills: string[];
   connections: { name: string; url: string }[];
   warnings: string[];
+}
+
+export interface KnowledgeDocument {
+  id: string;
+  name: string;
+  ownerProjectId: string;
+  sharedWith: string[];
+  bytes: number;
 }
 
 export interface AgentResult {

@@ -41,7 +41,7 @@ function reasoningParams(value: unknown): ReasoningParams | undefined {
   throw new LocalizedError(({ file }) => file.badReasoning);
 }
 
-function readNode(value: unknown): WorkflowNode {
+function readNode(value: unknown, includeProjectKnowledge: boolean): WorkflowNode {
   const node = object(value, (file) => file.node);
   const id = nonempty(node.id, (file) => file.nodeId);
   const type = node.type;
@@ -68,6 +68,9 @@ function readNode(value: unknown): WorkflowNode {
           reasoningParams: reasoningParams(data.reasoningParams),
           temperature: number(data.temperature),
           pluginIds,
+          knowledgeIds: includeProjectKnowledge && Array.isArray(data.knowledgeIds)
+            ? [...new Set(data.knowledgeIds.filter((entry): entry is string => typeof entry === 'string' && !!entry.trim()))]
+            : undefined,
           outputSchema: data.outputSchema == null
             ? undefined
             : object(data.outputSchema, (file) => file.nodeSchema(label)),
@@ -111,13 +114,13 @@ export function createId(prefix: string): string {
   return prefix + '-' + Array.from(random, (part) => part.toString(16).padStart(8, '0')).join('');
 }
 
-export function normalizeWorkflow(value: unknown): Workflow {
+function readWorkflow(value: unknown, includeProjectKnowledge: boolean): Workflow {
   const workflow = object(value, (file) => file.workflow);
   const metadata = object(workflow.metadata, (file) => file.metadata);
   if (!Array.isArray(workflow.nodes) || !Array.isArray(workflow.edges)) {
     throw new LocalizedError(({ file }) => file.missingGraph);
   }
-  const nodes = workflow.nodes.map(readNode);
+  const nodes = workflow.nodes.map((node) => readNode(node, includeProjectKnowledge));
   const nodesById = new Map(nodes.map((node) => [node.id, node]));
   if (nodesById.size !== nodes.length) throw new LocalizedError(({ file }) => file.duplicateNodes);
   const edges = workflow.edges.map((edge) => readEdge(edge, nodesById));
@@ -139,6 +142,10 @@ export function normalizeWorkflow(value: unknown): Workflow {
   };
 }
 
+export function normalizeWorkflow(value: unknown): Workflow {
+  return readWorkflow(value, true);
+}
+
 export function parseWorkflow(contents: string): Workflow {
   let value: unknown;
   try {
@@ -146,12 +153,12 @@ export function parseWorkflow(contents: string): Workflow {
   } catch {
     throw new LocalizedError(({ file }) => file.invalidJson);
   }
-  return normalizeWorkflow(value);
+  return readWorkflow(value, false);
 }
 
 export function serializeWorkflow(workflow: Workflow): string {
-  return JSON.stringify(normalizeWorkflow({
+  return JSON.stringify(readWorkflow({
     ...workflow,
     metadata: { ...workflow.metadata, updatedAt: new Date().toISOString() },
-  }), null, 2) + '\n';
+  }, false), null, 2) + '\n';
 }

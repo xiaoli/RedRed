@@ -1,7 +1,8 @@
-use crate::locale::Locale;
+use crate::{knowledge::Catalog, locale::Locale};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
+    collections::HashSet,
     fs::{self, File},
     io::{self, BufReader, BufWriter, ErrorKind, Write},
     path::Path,
@@ -37,14 +38,71 @@ pub struct Library {
     contents: Contents,
 }
 
-pub fn read(directory: &Path) -> io::Result<Library> {
+#[derive(Default, Serialize, Deserialize)]
+struct StoredLibrary {
+    #[serde(flatten)]
+    library: Library,
+    #[serde(default, skip_serializing_if = "Catalog::is_empty")]
+    knowledge: Catalog,
+}
+
+impl Contents {
+    fn project_ids(&self) -> HashSet<&str> {
+        let mut ids = HashSet::from(["personal"]);
+        if let Some(projects) = self.workspace.get("projects").and_then(Value::as_array) {
+            ids.extend(
+                projects
+                    .iter()
+                    .filter_map(|project| project.get("id")?.as_str()),
+            );
+        }
+        ids.remove("examples");
+        ids
+    }
+}
+
+fn read_stored(directory: &Path) -> io::Result<StoredLibrary> {
     let file = match File::open(directory.join(FILE_NAME)) {
         Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Library::default()),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(StoredLibrary::default()),
         Err(error) => return Err(error),
     };
     serde_json::from_reader(BufReader::new(file))
         .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))
+}
+
+pub fn read(directory: &Path) -> io::Result<Library> {
+    Ok(read_stored(directory)?.library)
+}
+
+pub(crate) fn read_knowledge(directory: &Path, locale: Locale) -> Result<Catalog, String> {
+    Ok(read_stored(directory)
+        .map_err(|_| knowledge_io_error(locale))?
+        .knowledge)
+}
+
+pub(crate) fn edit_knowledge<T>(
+    directory: &Path,
+    locale: Locale,
+    update: impl FnOnce(&mut Catalog, &HashSet<&str>) -> Result<T, String>,
+) -> Result<T, String> {
+    let _lock = lock(directory).map_err(|_| knowledge_io_error(locale))?;
+    let mut stored = read_stored(directory).map_err(|_| knowledge_io_error(locale))?;
+    let result = update(
+        &mut stored.knowledge,
+        &stored.library.contents.project_ids(),
+    )?;
+    write_json(directory, FILE_NAME, &stored).map_err(|_| knowledge_io_error(locale))?;
+    Ok(result)
+}
+
+fn knowledge_io_error(locale: Locale) -> String {
+    locale
+        .text(
+            "Could not access the local knowledge base.",
+            "无法访问本地知识库。",
+        )
+        .into()
 }
 
 pub fn save(
@@ -54,7 +112,8 @@ pub fn save(
     locale: Locale,
 ) -> io::Result<u32> {
     let _lock = lock(directory)?;
-    if read(directory)?.revision != revision {
+    let mut stored = read_stored(directory)?;
+    if stored.library.revision != revision {
         return Err(io::Error::other(
             locale.text(
                 "Another window updated the workflow library. Export any unsaved workflows, then reopen RedRed.",
@@ -69,7 +128,9 @@ pub fn save(
             "工作流列表的保存次数已达上限",
         ))
     })?;
-    write_json(directory, FILE_NAME, &Library { revision, contents })?;
+    stored.knowledge.retain_projects(&contents.project_ids());
+    stored.library = Library { revision, contents };
+    write_json(directory, FILE_NAME, &stored)?;
     Ok(revision)
 }
 
@@ -164,5 +225,42 @@ mod tests {
             ErrorKind::InvalidData
         );
         assert_eq!(fs::read_to_string(path).unwrap(), "{");
+    }
+
+    #[test]
+    fn workspace_saves_preserve_local_knowledge() {
+        let directory = tempfile::tempdir().unwrap();
+        let initial = Contents::default();
+        assert_eq!(save(directory.path(), 0, initial, Locale::En).unwrap(), 1);
+        edit_knowledge(directory.path(), Locale::En, |catalog, _| {
+            catalog.import(
+                "personal".into(),
+                "document-1".into(),
+                "Notes".into(),
+                "Locally stored text".into(),
+                Locale::En,
+            )
+        })
+        .unwrap();
+
+        assert_eq!(read(directory.path()).unwrap().revision, 1);
+        assert_eq!(
+            read_knowledge(directory.path(), Locale::En)
+                .unwrap()
+                .read("personal", "document-1", Locale::En)
+                .unwrap(),
+            "Locally stored text"
+        );
+        assert_eq!(
+            save(directory.path(), 1, Contents::default(), Locale::En).unwrap(),
+            2
+        );
+        assert_eq!(
+            read_knowledge(directory.path(), Locale::En)
+                .unwrap()
+                .read("personal", "document-1", Locale::En)
+                .unwrap(),
+            "Locally stored text"
+        );
     }
 }

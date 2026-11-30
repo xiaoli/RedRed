@@ -1,7 +1,8 @@
 use crate::{
     agent,
+    knowledge::{Catalog, Reference},
     locale::{message, Locale},
-    plugins,
+    plugins, workflow_library,
 };
 use futures_util::{stream::FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -24,6 +25,8 @@ pub struct WorkflowRequest {
     pub(crate) handoffs: Vec<Edge>,
     #[serde(default)]
     pub(crate) priorities: HashMap<String, u8>,
+    #[serde(rename = "projectId")]
+    pub(crate) project_id: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -509,6 +512,7 @@ async fn execute_node(
     node: &Node,
     input: agent::AgentResult,
     installed: &HashMap<&str, &plugins::Plugin>,
+    references: &[Reference<'_>],
     locale: Locale,
 ) -> Result<(agent::AgentResult, Option<Branch>), String> {
     match &node.kind {
@@ -520,7 +524,7 @@ async fn execute_node(
                 .filter(|name| seen.insert(name.as_str()))
                 .map(|name| installed[name.as_str()])
                 .collect::<Vec<_>>();
-            let result = agent::execute(config, &input.output, &active, locale).await?;
+            let result = agent::execute(config, &input.output, &active, references, locale).await?;
             Ok((result, None))
         }
         NodeKind::Condition { field, .. } => {
@@ -553,6 +557,31 @@ async fn execute_node(
     }
 }
 
+fn prepare_knowledge<'a>(
+    request: &WorkflowRequest,
+    catalog: &'a Catalog,
+    locale: Locale,
+) -> Result<Vec<Vec<Reference<'a>>>, String> {
+    request
+        .nodes
+        .iter()
+        .map(|node| {
+            let NodeKind::Agent { config, label } = &node.kind else {
+                return Ok(Vec::new());
+            };
+            catalog
+                .resolve(request.project_id.as_deref(), &config.knowledge_ids, locale)
+                .map_err(|error| {
+                    message!(
+                        locale,
+                        "Agent “{label}”: {error}",
+                        "Agent「{label}」：{error}"
+                    )
+                })
+        })
+        .collect()
+}
+
 pub async fn execute(
     request: &WorkflowRequest,
     directory: &Path,
@@ -567,10 +596,25 @@ pub async fn execute(
     }
 
     let prepared = schedule(request, locale).and_then(|schedule| {
-        resolve_plugins(request, directory, locale).map(|plugins| (schedule, plugins))
+        let catalog = if request.nodes.iter().any(|node| {
+            matches!(&node.kind, NodeKind::Agent { config, .. } if !config.knowledge_ids.is_empty())
+        }) {
+            workflow_library::read_knowledge(directory, locale)?
+        } else {
+            Catalog::default()
+        };
+        let plugins = resolve_plugins(request, &directory.join("plugins"), locale)?;
+        Ok((schedule, plugins, catalog))
     });
-    let (schedule, installed) = match prepared {
+    let (schedule, installed, catalog) = match prepared {
         Ok(prepared) => prepared,
+        Err(error) => {
+            run.fail(error);
+            return;
+        }
+    };
+    let references = match prepare_knowledge(request, &catalog, locale) {
+        Ok(references) => references,
         Err(error) => {
             run.fail(error);
             return;
@@ -631,12 +675,17 @@ pub async fn execute(
             let input_override = request.inputs.get(&node.id);
             let input = node_input(node, input_override, run, &sources);
             let installed = &installed;
+            let references = &references[index];
 
             run.nodes[index].status = NodeStatus::Running;
             run.nodes[index].started_at = Some(now());
             on_update(run, index);
-            running
-                .push(async move { (index, execute_node(node, input, installed, locale).await) });
+            running.push(async move {
+                (
+                    index,
+                    execute_node(node, input, installed, references, locale).await,
+                )
+            });
         }
         if cancellation.is_cancelled() {
             break RunStatus::Cancelled;

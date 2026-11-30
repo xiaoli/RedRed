@@ -1,5 +1,6 @@
 mod agent;
 mod history;
+mod knowledge;
 mod locale;
 mod plugins;
 mod project_schedule;
@@ -9,7 +10,7 @@ mod workflow_library;
 #[cfg(test)]
 mod tests;
 
-use locale::Locale;
+use locale::{message, Locale};
 use serde::Serialize;
 use std::{
     io::{ErrorKind, Write},
@@ -149,11 +150,19 @@ async fn execute_agent_node(
     app: AppHandle,
     config: agent::AgentConfig,
     user_message: String,
+    project_id: Option<String>,
     locale: Locale,
 ) -> Result<agent::AgentResult, String> {
-    let installed = plugins::resolve(&plugin_directory(&app)?, &config.plugin_ids, locale)?;
+    let directory = app_data_directory(&app)?;
+    let catalog = if config.knowledge_ids.is_empty() {
+        knowledge::Catalog::default()
+    } else {
+        workflow_library::read_knowledge(&directory, locale)?
+    };
+    let references = catalog.resolve(project_id.as_deref(), &config.knowledge_ids, locale)?;
+    let installed = plugins::resolve(&directory.join("plugins"), &config.plugin_ids, locale)?;
     let selected = installed.iter().collect::<Vec<_>>();
-    agent::execute(&config, &user_message, &selected, locale).await
+    agent::execute(&config, &user_message, &selected, &references, locale).await
 }
 
 #[tauri::command]
@@ -224,7 +233,7 @@ pub(crate) async fn execute_run(
         Ok(request) => {
             workflow::execute(
                 request,
-                &directory.join("plugins"),
+                directory,
                 &mut run,
                 &guard.cancellation,
                 locale,
@@ -382,14 +391,18 @@ async fn write_export(path: PathBuf, text: String, locale: Locale) -> Result<(),
 }
 
 #[derive(Serialize)]
-struct MeetingNotes {
+struct TextFile {
     name: String,
     content: String,
 }
 
 const MEETING_NOTES_MAX_BYTES: u64 = 1024 * 1024;
 
-async fn read_meeting_notes(path: PathBuf, locale: Locale) -> Result<MeetingNotes, String> {
+async fn read_meeting_notes(path: PathBuf, locale: Locale) -> Result<TextFile, String> {
+    read_text_file(path, MEETING_NOTES_MAX_BYTES, locale).await
+}
+
+async fn read_text_file(path: PathBuf, max_bytes: u64, locale: Locale) -> Result<TextFile, String> {
     let extension = path.extension().and_then(|extension| extension.to_str());
     if !extension.is_some_and(|extension| {
         extension.eq_ignore_ascii_case("txt") || extension.eq_ignore_ascii_case("md")
@@ -403,29 +416,37 @@ async fn read_meeting_notes(path: PathBuf, locale: Locale) -> Result<MeetingNote
     if !metadata.is_file() {
         return Err(read_error.into());
     }
-    let too_large = locale.text(
-        "Choose a file no larger than 1 MiB.",
-        "请选择不超过 1 MiB 的文件。",
-    );
-    if metadata.len() > MEETING_NOTES_MAX_BYTES {
-        return Err(too_large.into());
+    let too_large = || {
+        let size = if max_bytes == MEETING_NOTES_MAX_BYTES {
+            "1 MiB".to_owned()
+        } else {
+            format!("{} KiB", max_bytes / 1024)
+        };
+        message!(
+            locale,
+            "Choose a file no larger than {size}.",
+            "请选择不超过 {size} 的文件。"
+        )
+    };
+    if metadata.len() > max_bytes {
+        return Err(too_large());
     }
 
     let mut bytes = Vec::new();
     tokio::fs::File::open(&path)
         .await
         .map_err(|_| read_error)?
-        .take(MEETING_NOTES_MAX_BYTES + 1)
+        .take(max_bytes + 1)
         .read_to_end(&mut bytes)
         .await
         .map_err(|_| read_error)?;
-    if bytes.len() as u64 > MEETING_NOTES_MAX_BYTES {
-        return Err(too_large.into());
+    if bytes.len() as u64 > max_bytes {
+        return Err(too_large());
     }
     let content = String::from_utf8(bytes).map_err(|_| {
         locale.text(
-            "Save the notes as UTF-8 text and try again.",
-            "请将会议记录另存为 UTF-8 文本后重试。",
+            "Save the file as UTF-8 text and try again.",
+            "请将文件另存为 UTF-8 文本后重试。",
         )
     })?;
     let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
@@ -440,7 +461,7 @@ async fn read_meeting_notes(path: PathBuf, locale: Locale) -> Result<MeetingNote
         .ok_or(read_error)?
         .to_string_lossy()
         .into_owned();
-    Ok(MeetingNotes {
+    Ok(TextFile {
         name,
         content: content.to_owned(),
     })
@@ -451,7 +472,7 @@ async fn import_meeting_notes(
     app: AppHandle,
     title: String,
     locale: Locale,
-) -> Result<Option<MeetingNotes>, String> {
+) -> Result<Option<TextFile>, String> {
     let Some(file) = app
         .dialog()
         .file()
@@ -463,6 +484,124 @@ async fn import_meeting_notes(
     };
     let path = file.into_path().map_err(|error| error.to_string())?;
     read_meeting_notes(path, locale).await.map(Some)
+}
+
+#[tauri::command]
+async fn list_knowledge_documents(
+    app: AppHandle,
+    project_id: String,
+    locale: Locale,
+) -> Result<Vec<knowledge::DocumentSummary>, String> {
+    let directory = app_data_directory(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(workflow_library::read_knowledge(&directory, locale)?.list(&project_id))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn read_knowledge_document(
+    app: AppHandle,
+    project_id: String,
+    document_id: String,
+    locale: Locale,
+) -> Result<String, String> {
+    let directory = app_data_directory(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        workflow_library::read_knowledge(&directory, locale)?.read(
+            &project_id,
+            &document_id,
+            locale,
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn import_knowledge_document(
+    app: AppHandle,
+    project_id: String,
+    document_id: String,
+    title: String,
+    locale: Locale,
+) -> Result<bool, String> {
+    let directory = app_data_directory(&app)?;
+    let Some(file) = app
+        .dialog()
+        .file()
+        .set_title(title)
+        .add_filter("Text / Markdown", &["txt", "md"])
+        .blocking_pick_file()
+    else {
+        return Ok(false);
+    };
+    let path = file.into_path().map_err(|error| error.to_string())?;
+    let file = read_text_file(path, knowledge::MAX_FILE_BYTES, locale).await?;
+    tauri::async_runtime::spawn_blocking(move || {
+        workflow_library::edit_knowledge(&directory, locale, |catalog, projects| {
+            if !projects.contains(project_id.as_str()) {
+                return Err(locale
+                    .text("This project is unavailable.", "此项目不可用。")
+                    .into());
+            }
+            catalog.import(project_id, document_id, file.name, file.content, locale)
+        })?;
+        Ok(true)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn share_knowledge_document(
+    app: AppHandle,
+    project_id: String,
+    document_id: String,
+    target_project_id: String,
+    enabled: bool,
+    locale: Locale,
+) -> Result<(), String> {
+    let directory = app_data_directory(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        workflow_library::edit_knowledge(&directory, locale, |catalog, projects| {
+            if target_project_id == project_id || !projects.contains(target_project_id.as_str()) {
+                return Err(locale
+                    .text(
+                        "The receiving project is unavailable.",
+                        "接收资料的项目不可用。",
+                    )
+                    .into());
+            }
+            catalog.share(
+                &project_id,
+                &document_id,
+                target_project_id,
+                enabled,
+                locale,
+            )
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn delete_knowledge_document(
+    app: AppHandle,
+    project_id: String,
+    document_id: String,
+    locale: Locale,
+) -> Result<(), String> {
+    let directory = app_data_directory(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        workflow_library::edit_knowledge(&directory, locale, |catalog, _| {
+            catalog.delete(&project_id, &document_id, locale)
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -521,6 +660,11 @@ pub fn run() {
             export_workflow,
             import_meeting_notes,
             export_meeting_minutes,
+            list_knowledge_documents,
+            read_knowledge_document,
+            import_knowledge_document,
+            share_knowledge_document,
+            delete_knowledge_document,
         ])
         .run(tauri::generate_context!())
         .expect("error while running RedRed");

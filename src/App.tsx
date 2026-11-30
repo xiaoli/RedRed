@@ -1,16 +1,18 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Copy, Download, FolderOpen, History, PackagePlus, PanelLeft, Play, Plus, Settings, TestTube2, X } from 'lucide-react';
+import { BookOpen, Copy, Download, FolderOpen, History, PackagePlus, PanelLeft, Play, Plus, Settings, TestTube2, X } from 'lucide-react';
 import { ReactFlowProvider } from '@xyflow/react';
 import { AgentTester } from './components/AgentTester';
 import { FlowEditor } from './components/FlowEditor';
 import { LanguageSelect } from './components/LanguageSelect';
 import { NodePropertiesPanel } from './components/NodePropertiesPanel';
+import { ProjectKnowledgeDialog } from './components/ProjectKnowledgeDialog';
 import { ProjectSettings } from './components/ProjectSettings';
 import { Settings as SettingsPanel } from './components/Settings';
 import { WorkflowDialog } from './components/WorkflowDialog';
 import { WorkflowHistoryDialog } from './components/WorkflowHistoryDialog';
 import { WorkflowRunPanel } from './components/WorkflowRunPanel';
 import { WorkspaceSidebar } from './components/WorkspaceSidebar';
+import { useKnowledgeDocuments } from './hooks/useKnowledgeDocuments';
 import { useWorkflowRun } from './hooks/useWorkflowRun';
 import { createWorkflowRunRequest, exportWorkflow, importWorkflow, installCodeReviewExamplePlugin, listPlugins, syncProjectSchedules } from './lib/api';
 import { asError, errorText, useLocaleStore, useMessages, type Message } from './lib/i18n';
@@ -45,6 +47,7 @@ function App() {
   const [showRunPanel, setShowRunPanel] = useState(false);
   const [exampleModelId, setExampleModelId] = useState('');
   const [showRunHistory, setShowRunHistory] = useState(false);
+  const [showKnowledge, setShowKnowledge] = useState(false);
   const [plugins, setPlugins] = useState<PluginSummary[] | null>(null);
   const [pluginError, setPluginError] = useState<Error | null>(null);
   const [fileBusy, setFileBusy] = useState(false);
@@ -66,6 +69,8 @@ function App() {
   const activeCanvasProjectId = currentProjectId ?? personalProjectId;
   const currentProjectName = currentProjectId === examplesProjectId ? projectText.examples : projectChoices.find(({ id }) => id === currentProjectId)?.name;
   const selectedProject = selection?.kind === 'project' ? projects.find(({ id }) => id === selection.id) : undefined;
+  const knowledgeProjectId = currentProjectId === examplesProjectId || loadError ? undefined : currentProjectId;
+  const knowledgeLibrary = useKnowledgeDocuments(showKnowledge || selectedNode?.type === 'agent' ? knowledgeProjectId : undefined);
   const projectGraph = useMemo(() => {
     if (!selectedProject || !currentProjectName) return;
     const workflows = savedWorkflows.filter(({ id }) => placements[placementKey(id)]?.projectId === selectedProject.id);
@@ -164,6 +169,7 @@ function App() {
     setShowRunPanel(false);
     setExampleModelId('');
     setTestAgent(null);
+    setShowKnowledge(false);
     setFileNotice(null);
     execution.reset();
   }
@@ -368,7 +374,7 @@ function App() {
               <FlowEditor
                 projectId={activeCanvasProjectId}
                 locked={running || fileBusy || !!loadError}
-                historyBlocked={showSettings || showRunHistory || !!workspaceDialog || !!testAgent}
+                historyBlocked={showSettings || showRunHistory || showKnowledge || !!workspaceDialog || !!testAgent}
                 selection={selection}
                 selectedNodeId={selectedNodeId}
                 focusRequest={focusRequest}
@@ -400,6 +406,9 @@ function App() {
                   </button>
                   <button type="button" disabled={!canManage} onClick={() => setWorkspaceDialog({ mode: 'project', id: selectedProject.id })} className={button}>{projectText.manage}</button>
                 </div>
+                <button type="button" disabled={!canManage} onClick={() => setShowKnowledge(true)} className={button}>
+                  <BookOpen aria-hidden="true" className="h-4 w-4" /> {messages.knowledge.title}
+                </button>
                 {!!projectGraph.errors.size && <p role="alert" className="text-xs text-red-800">{projectText.invalidLinks}</p>}
                 <ProjectSettings key={selectedProject.id} project={selectedProject} workflows={projectGraph.workflows} links={projectGraph.links} errors={projectGraph.errors} disabled={!canManage} />
               </>
@@ -436,6 +445,12 @@ function App() {
               nodeData={selectedNode.data}
               plugins={plugins}
               pluginError={pluginError}
+              knowledge={knowledgeProjectId ? {
+                projectId: knowledgeProjectId,
+                documents: knowledgeLibrary.documents,
+                error: knowledgeLibrary.error,
+                onOpen: () => setShowKnowledge(true),
+              } : undefined}
               readOnly={isExample}
               onClose={() => setSelectedNodeId(null)}
               onSave={(data) => {
@@ -504,6 +519,7 @@ function App() {
             fileBusy={fileBusy}
             onFileBusyChange={setFileBusy}
             projectRun={projectGraph?.run?.options}
+            projectId={knowledgeProjectId}
             projectWorkflowNames={projectGraph?.run?.workflowNames}
             example={isExample ? {
               modelId: exampleModelId,
@@ -526,7 +542,11 @@ function App() {
         pluginError={pluginError}
         onRefreshPlugins={refreshPlugins}
       />
-      {testAgent && <AgentTester nodeData={testAgent} onClose={() => setTestAgent(null)} />}
+      {testAgent && knowledgeProjectId && <AgentTester nodeData={testAgent} projectId={knowledgeProjectId} onClose={() => setTestAgent(null)} />}
+      {showKnowledge && knowledgeProjectId && (
+        <ProjectKnowledgeDialog key={knowledgeProjectId} projectId={knowledgeProjectId} projects={projectChoices}
+          library={knowledgeLibrary} savingProject={saving} onClose={() => setShowKnowledge(false)} />
+      )}
       {showRunHistory && <WorkflowHistoryDialog liveRun={execution.run} onClose={() => setShowRunHistory(false)} />}
       {workspaceDialog && (
         <WorkflowDialog

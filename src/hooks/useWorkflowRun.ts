@@ -13,7 +13,7 @@ export function useWorkflowRun() {
   const [canCancel, setCanCancel] = useState(false);
   const [cancelling, setCancelling] = useState(false);
 
-  async function start(workflow: Workflow, inputs: Record<string, string>, options?: WorkflowRunOptions) {
+  async function start(workflow: Workflow, inputs: Record<string, string>, options?: WorkflowRunOptions, projectId?: string) {
     if (activeId.current) return;
     const id = createId('run');
     activeId.current = id;
@@ -49,7 +49,7 @@ export function useWorkflowRun() {
             ? { ...current, startedAt: update.startedAt }
             : { ...current, nodes: current.nodes.map((node) => node.id === update.node.id ? update.node : node) };
         });
-      }, options);
+      }, options, projectId);
       setRun(result.run);
       setHistoryError(result.historyError);
     } catch (problem) {
