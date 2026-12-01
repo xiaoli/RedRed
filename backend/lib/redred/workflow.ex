@@ -15,9 +15,12 @@ defmodule RedRed.Workflow do
              is_map(inputs) and locale in ["en", "zh-CN"] do
     with true <- valid_id?(id),
          true <- nodes != [] and Enum.all?(nodes, &valid_node?/1),
-         true <- request["handoffs"] in [nil, []] and request["priorities"] in [nil, %{}],
+         handoffs when is_nil(handoffs) or is_list(handoffs) <- request["handoffs"],
+         priorities when is_nil(priorities) or is_map(priorities) <- request["priorities"],
+         priorities = priorities || %{},
          true <- Enum.all?(inputs, fn {_, text} -> is_binary(text) end),
-         {:ok, graph} <- Graph.build(nodes, edges) do
+         {:ok, graph} <- Graph.build(nodes, edges, handoffs || []),
+         true <- Enum.all?(priorities, &valid_priority?(&1, graph.nodes)) do
       run = %{
         "id" => id,
         "workflowId" => workflow_id,
@@ -30,7 +33,8 @@ defmodule RedRed.Workflow do
         "error" => nil
       }
 
-      {:ok, run, Map.put(graph, :inputs, inputs), locale}
+      plan = graph |> Map.put(:inputs, inputs) |> Map.put(:priorities, priorities)
+      {:ok, run, plan, locale}
     else
       _ -> :error
     end
@@ -97,18 +101,53 @@ defmodule RedRed.Workflow do
 
   defp valid_data?(_, _), do: false
 
+  defp valid_priority?({id, priority}, nodes),
+    do: priority in [0, 1, 2] and is_map_key(nodes, id)
+
   defp dispatch(id, graph, locale, state) when map_size(state.running) < @max_parallel_nodes do
-    case :queue.out(state.ready) do
-      {{:value, node_id}, ready} ->
+    case take_ready(state.ready, graph.priorities) do
+      {node_id, ready} when is_binary(node_id) ->
         state = start_ready_node(id, graph, locale, %{state | ready: ready}, node_id)
         dispatch(id, graph, locale, state)
 
-      {:empty, _} ->
+      {nil, _} ->
         await_node(id, graph, locale, state)
     end
   end
 
   defp dispatch(id, graph, locale, state), do: await_node(id, graph, locale, state)
+
+  defp take_ready(queue, priorities) when map_size(priorities) == 0 do
+    case :queue.out(queue) do
+      {{:value, node_id}, rest} -> {node_id, rest}
+      {:empty, _} -> {nil, queue}
+    end
+  end
+
+  defp take_ready(queue, priorities) do
+    ready = :queue.to_list(queue)
+
+    best =
+      Enum.with_index(ready)
+      |> Enum.reduce(nil, fn {node_id, index}, best ->
+        priority = Map.get(priorities, node_id, 0)
+
+        case best do
+          nil -> {index, priority}
+          {_best_index, best_priority} when priority > best_priority -> {index, priority}
+          _ -> best
+        end
+      end)
+
+    case best do
+      nil ->
+        {nil, queue}
+
+      {index, _priority} ->
+        {node_id, remaining} = List.pop_at(ready, index)
+        {node_id, :queue.from_list(remaining)}
+    end
+  end
 
   defp start_ready_node(id, graph, locale, state, node_id) do
     incoming = Map.get(graph.upstream, node_id, [])

@@ -50,7 +50,12 @@ export function WorkflowRunPanel({ workflow, execution, onClose, visible, fileBu
   ]));
   const running = run?.status === 'running';
   const meetingExample = !!example && workflow.id === meetingExampleId;
-  const background = meetingExample ? 'preferred' : example && workflow.id === quickSummaryExampleId ? 'required' : undefined;
+  const projectUsesDesktop = projectRun && workflow.nodes.some((node) =>
+    node.type === 'agent' && (node.data.pluginIds?.length || node.data.knowledgeIds?.length)
+  );
+  const background = (projectRun && !projectUsesDesktop) || meetingExample
+    ? 'preferred'
+    : example && workflow.id === quickSummaryExampleId ? 'required' : undefined;
   const completedMinutes = meetingExample && run?.status === 'completed' && run.workflowId === workflow.id
     ? run.nodes.find((node) => node.nodeType === 'output' && node.status === 'completed')?.result?.output
     : undefined;

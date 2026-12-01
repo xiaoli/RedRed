@@ -109,10 +109,16 @@ export function cancelWorkflow(runId: string) {
   return invoke<boolean>('cancel_workflow', { runId, locale: getLocale() });
 }
 
-export function startElixirWorkflow(runId: string, workflow: Workflow, inputs: Record<string, string>, allowDesktopFallback: boolean) {
+export function startElixirWorkflow(
+  runId: string,
+  workflow: Workflow,
+  inputs: Record<string, string>,
+  allowDesktopFallback: boolean,
+  options?: WorkflowRunOptions,
+) {
   return invoke<WorkflowRun | null>('start_elixir_run', {
     run: { id: runId, workflowId: workflow.id, workflowName: workflow.metadata.name },
-    request: createWorkflowRunRequest(workflow, inputs),
+    request: createWorkflowRunRequest(workflow, inputs, options),
     locale: getLocale(),
     allowDesktopFallback,
   });

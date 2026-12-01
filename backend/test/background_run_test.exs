@@ -169,6 +169,178 @@ defmodule RedRed.BackgroundRunTest do
     refute_received {:model_request, _, _}
   end
 
+  @tag :tmp_dir
+  test "a project handoff sends one workflow output to the downstream input", %{
+    tmp_dir: directory
+  } do
+    start_supervised!({Task.Supervisor, name: RedRed.RunTasks})
+    start_supervised!({RedRed.Runs, directory})
+    model = serve({ModelFixture, self()})
+    server = serve({RedRed.Router, "test-token"})
+
+    nodes = [
+      project_input("source-input", "Source"),
+      project_agent("source-agent", "Extract decisions", model),
+      project_output("source-output", "Decision draft"),
+      project_input("target-input", "Review input"),
+      project_agent("target-agent", "Review draft", model),
+      project_output("target-output", "Reviewed decisions")
+    ]
+
+    payload = %{
+      run: %{
+        id: "run-elixir-00000000000000000000000000000004",
+        workflowId: "project:trial",
+        workflowName: "Trial project"
+      },
+      locale: "en",
+      request: %{
+        nodes: nodes,
+        edges: [
+          %{source: "source-input", target: "source-agent"},
+          %{source: "source-agent", target: "source-output"},
+          %{source: "target-input", target: "target-agent"},
+          %{source: "target-agent", target: "target-output"}
+        ],
+        handoffs: [%{source: "source-output", target: "target-input"}],
+        inputs: %{"source-input" => "Meeting notes"}
+      }
+    }
+
+    assert %{status: 202, body: %{"id" => id}} =
+             request(server, :post, "/v1/runs", json: payload)
+
+    assert_receive {:model_request, source, %{"model" => "source-agent"} = source_request},
+                   1_000
+
+    assert user_input(source_request) == "Meeting notes"
+    send(source, {:reply, "Launch the trial next week"})
+
+    assert_receive {:model_request, target, %{"model" => "target-agent"} = target_request},
+                   1_000
+
+    assert user_input(target_request) == "Launch the trial next week"
+    send(target, {:reply, "Approved for the first week"})
+
+    run = terminal_snapshot(server, id)
+    assert run["status"] == "completed"
+    assert node(run, "target-output")["result"]["output"] == "Approved for the first week"
+  end
+
+  @tag :tmp_dir
+  test "a project run uses workflow priority to order ready agents", %{tmp_dir: directory} do
+    start_supervised!({Task.Supervisor, name: RedRed.RunTasks})
+    start_supervised!({RedRed.Runs, directory})
+    model = serve({ModelFixture, self()})
+    server = serve({RedRed.Router, "test-token"})
+    agent_ids = Enum.map(0..5, &"agent-#{&1}")
+
+    nodes = Enum.map(agent_ids, &project_agent(&1, &1, model))
+
+    payload = %{
+      run: %{
+        id: "run-elixir-00000000000000000000000000000005",
+        workflowId: "project:trial",
+        workflowName: "Trial project"
+      },
+      locale: "en",
+      request: %{
+        nodes: nodes,
+        edges: [],
+        inputs: %{},
+        priorities: %{"agent-3" => 1, "agent-4" => 2, "agent-5" => 2}
+      }
+    }
+
+    assert %{status: 202, body: %{"id" => id}} =
+             request(server, :post, "/v1/runs", json: payload)
+
+    running =
+      for _ <- 1..4 do
+        assert_receive {:model_request, process, %{"model" => model}}, 1_000
+        {model, process}
+      end
+
+    assert Enum.sort(Enum.map(running, &elem(&1, 0))) ==
+             ["agent-0", "agent-3", "agent-4", "agent-5"]
+
+    agent_4 = running |> Enum.find(fn {model, _} -> model == "agent-4" end) |> elem(1)
+    send(agent_4, :reply)
+    assert_receive {:model_request, fifth, %{"model" => "agent-1"}}, 1_000
+    send(fifth, :reply)
+    assert_receive {:model_request, sixth, %{"model" => "agent-2"}}, 1_000
+
+    Enum.each(running, fn
+      {"agent-4", _} -> :ok
+      {_, process} -> send(process, :reply)
+    end)
+
+    send(sixth, :reply)
+    assert terminal_snapshot(server, id)["status"] == "completed"
+  end
+
+  @tag :tmp_dir
+  test "the backend rejects project cycles, multiply connected inputs and invalid priorities", %{
+    tmp_dir: directory
+  } do
+    start_supervised!({Task.Supervisor, name: RedRed.RunTasks})
+    start_supervised!({RedRed.Runs, directory})
+    model = serve({ModelFixture, self()})
+    server = serve({RedRed.Router, "test-token"})
+    input = project_input("in", "Input")
+    agent = project_agent("agent", "Agent", model)
+    output = project_output("out", "Output")
+
+    base_request = %{
+      nodes: [input, agent, output],
+      edges: [%{source: "in", target: "agent"}, %{source: "agent", target: "out"}],
+      inputs: %{"in" => "Source text"}
+    }
+
+    invalid_requests = [
+      Map.put(base_request, :handoffs, [%{source: "out", target: "in"}]),
+      Map.put(base_request, :priorities, %{"agent" => 9}),
+      Map.put(base_request, :priorities, %{"missing" => 2}),
+      Map.put(base_request, :handoffs, [%{source: "in", target: "out"}]),
+      Map.merge(base_request, %{
+        nodes: [
+          project_agent("first-agent", "First", model),
+          project_output("first-output", "First output"),
+          project_agent("second-agent", "Second", model),
+          project_output("second-output", "Second output"),
+          project_input("target-input", "Target"),
+          project_output("target-output", "Target output")
+        ],
+        edges: [
+          %{source: "first-agent", target: "first-output"},
+          %{source: "second-agent", target: "second-output"},
+          %{source: "target-input", target: "target-output"}
+        ],
+        handoffs: [
+          %{source: "first-output", target: "target-input"},
+          %{source: "second-output", target: "target-input"}
+        ]
+      })
+    ]
+
+    for {invalid_request, index} <- Enum.with_index(invalid_requests, 6) do
+      payload = %{
+        run: %{
+          id: "run-elixir-" <> String.pad_leading(Integer.to_string(index, 16), 32, "0"),
+          workflowId: "project:trial",
+          workflowName: "Trial project"
+        },
+        locale: "en",
+        request: invalid_request
+      }
+
+      assert %{status: 422, body: %{"error" => "invalidWorkflow"}} =
+               request(server, :post, "/v1/runs", json: payload)
+    end
+
+    refute_received {:model_request, _, _}
+  end
+
   defp start_meeting(directory) do
     start_supervised!({Task.Supervisor, name: RedRed.RunTasks})
     start_supervised!({RedRed.Runs, directory})
@@ -200,6 +372,17 @@ defmodule RedRed.BackgroundRunTest do
 
   defp user_input(request), do: List.last(request["messages"])["content"]
   defp node(run, id), do: Enum.find(run["nodes"], &(&1["id"] == id))
+
+  defp project_input(id, label), do: %{id: id, type: "input", data: %{label: label}}
+  defp project_output(id, label), do: %{id: id, type: "output", data: %{label: label}}
+
+  defp project_agent(id, label, model) do
+    %{
+      id: id,
+      type: "agent",
+      data: %{label: label, modelId: id, baseUrl: model}
+    }
+  end
 
   defp serve(plug) do
     server =

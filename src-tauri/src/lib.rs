@@ -20,6 +20,7 @@ use std::{
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use tauri::{ipc::Channel, AppHandle, Manager, RunEvent, State};
 use tauri_plugin_dialog::DialogExt;
@@ -35,7 +36,7 @@ fn plugin_directory(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct ActiveWorkflow(Arc<Mutex<Option<ActiveRun>>>);
+pub(crate) struct ActiveWorkflow(Arc<Mutex<Option<Arc<ActiveRun>>>>);
 
 struct ActiveRun {
     id: String,
@@ -44,7 +45,7 @@ struct ActiveRun {
 
 pub(crate) struct RunGuard {
     active: ActiveWorkflow,
-    cancellation: CancellationToken,
+    run: Arc<ActiveRun>,
 }
 
 impl ActiveWorkflow {
@@ -53,20 +54,28 @@ impl ActiveWorkflow {
         if active.is_some() {
             return None;
         }
-        let cancellation = CancellationToken::new();
-        *active = Some(ActiveRun {
+        let run = Arc::new(ActiveRun {
             id: id.to_owned(),
-            cancellation: cancellation.clone(),
+            cancellation: CancellationToken::new(),
         });
+        *active = Some(Arc::clone(&run));
         Some(RunGuard {
             active: self.clone(),
-            cancellation,
+            run,
         })
     }
 
+    fn find(&self, id: &str) -> Option<Arc<ActiveRun>> {
+        self.0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|run| run.id == id)
+            .cloned()
+    }
+
     fn cancel(&self, id: &str) -> bool {
-        let active = self.0.lock().unwrap();
-        let Some(run) = active.as_ref().filter(|run| run.id == id) else {
+        let Some(run) = self.find(id) else {
             return false;
         };
         run.cancellation.cancel();
@@ -76,11 +85,22 @@ impl ActiveWorkflow {
     fn id(&self) -> Option<String> {
         self.0.lock().unwrap().as_ref().map(|run| run.id.clone())
     }
+
+    fn release(&self, run: &Arc<ActiveRun>) {
+        let mut active = self.0.lock().unwrap();
+        if active
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, run))
+        {
+            run.cancellation.cancel();
+            *active = None;
+        }
+    }
 }
 
 impl Drop for RunGuard {
     fn drop(&mut self) {
-        *self.active.0.lock().unwrap() = None;
+        self.active.release(&self.run);
     }
 }
 
@@ -193,6 +213,7 @@ async fn test_model_connection(
 #[tauri::command]
 async fn start_elixir_run(
     backend: State<'_, ElixirService>,
+    active: State<'_, ActiveWorkflow>,
     run: workflow::RunIdentity,
     request: Value,
     locale: Locale,
@@ -203,28 +224,66 @@ async fn start_elixir_run(
     if !elixir_backend::is_run_id(&run.id) {
         return Err(locale.text("The run ID is invalid.", "运行 ID 无效").into());
     }
+    let guard =
+        if run.workflow_id.starts_with("project:") {
+            Some(active.try_start(&run.id).ok_or_else(|| {
+                locale.text("A workflow is already running.", "已有工作流正在运行")
+            })?)
+        } else {
+            None
+        };
     let result = match backend.required().await {
         Ok(backend) => {
-            backend
-                .request(
+            let result = backend
+                .request::<workflow::WorkflowRun>(
                     Method::POST,
                     "/v1/runs",
                     Some(json!({ "run": run, "request": request, "locale": locale })),
                 )
-                .await
+                .await;
+            // A lost response can leave the project running in Elixir.
+            if let Some(guard) = guard.filter(|_| match &result {
+                Ok(run) => run.summary.status == workflow::RunStatus::Running,
+                Err(Error::RequestFailed) => true,
+                _ => false,
+            }) {
+                tokio::spawn(watch_elixir_run(backend, guard));
+            }
+            result
         }
         Err(error) => Err(error),
     };
     match result {
         Ok(run) => Ok(Some(run)),
-        Err(Error::Unavailable) if allow_desktop_fallback => Ok(None),
-        // Older services reject the meeting example before accepting a run.
+        Err(Error::Unavailable | Error::VerificationFailed) if allow_desktop_fallback => Ok(None),
+        // The service rejected the graph before accepting a run.
         Err(Error::Response(ref value))
-            if allow_desktop_fallback && value["error"] == "unsupportedWorkflow" =>
+            if allow_desktop_fallback
+                && matches!(
+                    value["error"].as_str(),
+                    Some("unsupportedWorkflow" | "invalidWorkflow")
+                ) =>
         {
             Ok(None)
         }
         Err(error) => Err(error.message(locale)),
+    }
+}
+
+async fn watch_elixir_run(backend: elixir_backend::Backend, guard: RunGuard) {
+    use elixir_backend::Error;
+
+    let path = format!("/v1/runs/{}", guard.run.id);
+    while !guard.run.cancellation.is_cancelled() {
+        match backend
+            .request::<workflow::WorkflowRun>(Method::GET, &path, None)
+            .await
+        {
+            Ok(run) if run.summary.status != workflow::RunStatus::Running => return,
+            Err(Error::Unavailable) => return,
+            Err(Error::Response(value)) if value["error"] == "notFound" => return,
+            _ => tokio::time::sleep(Duration::from_millis(750)).await,
+        }
     }
 }
 
@@ -294,7 +353,7 @@ pub(crate) async fn execute_run(
                 request,
                 directory,
                 &mut run,
-                &guard.cancellation,
+                &guard.run.cancellation,
                 locale,
                 |run, index| {
                     has_checkpoint |=
@@ -376,22 +435,28 @@ async fn get_workflow_run(
     run_id: String,
     locale: Locale,
 ) -> Result<workflow::WorkflowRun, String> {
-    let dir = app_data_directory(&app)?;
-    let mut directory = dir.join("runs");
-    if elixir_backend::is_run_id(&run_id) {
+    let (directory, active_id) = if elixir_backend::is_run_id(&run_id) {
+        let tracked = active.find(&run_id);
         if let Some(backend) = backend
             .discover()
             .await
             .map_err(|error| error.message(locale))?
         {
-            return backend
-                .request(Method::GET, &format!("/v1/runs/{run_id}"), None)
+            let run = backend
+                .request::<workflow::WorkflowRun>(Method::GET, &format!("/v1/runs/{run_id}"), None)
                 .await
-                .map_err(|error| error.message(locale));
+                .map_err(|error| error.message(locale))?;
+            if let Some(tracked) =
+                tracked.filter(|_| run.summary.status != workflow::RunStatus::Running)
+            {
+                active.release(&tracked);
+            }
+            return Ok(run);
         }
-        directory = backend.history_directory();
-    }
-    let active_id = active.id();
+        (backend.history_directory(), None)
+    } else {
+        (app_data_directory(&app)?.join("runs"), active.id())
+    };
     tokio::task::spawn_blocking(move || {
         history::read(&directory, &run_id, active_id.as_deref(), locale)
     })

@@ -35,6 +35,7 @@ pub(crate) struct Backend {
 
 pub(crate) enum Error {
     Unavailable,
+    VerificationFailed,
     RequestFailed,
     Response(Value),
 }
@@ -43,7 +44,7 @@ impl Error {
     pub(crate) fn message(self, locale: Locale) -> String {
         let name = match &self {
             Self::Response(value) => value.get("error").and_then(Value::as_str),
-            Self::Unavailable | Self::RequestFailed => None,
+            Self::Unavailable | Self::VerificationFailed | Self::RequestFailed => None,
         };
         locale
             .text(
@@ -258,7 +259,14 @@ impl Backend {
             .get(format!("{origin}/v1/identity/{challenge}"))
             .send()
             .await
-            .and_then(reqwest::Response::error_for_status)
+            .map_err(|error| {
+                if error.is_connect() && !error.is_timeout() {
+                    Error::Unavailable
+                } else {
+                    Error::VerificationFailed
+                }
+            })?
+            .error_for_status()
             .map_err(|_| Error::Unavailable)?
             .json::<[u8; 32]>()
             .await

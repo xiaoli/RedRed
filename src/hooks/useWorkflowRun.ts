@@ -80,7 +80,13 @@ export function useWorkflowRun() {
     setRun(initialRun);
     try {
       if (background) {
-        const snapshot = await startElixirWorkflow(id, workflow, inputs, background === 'preferred');
+        const snapshot = await startElixirWorkflow(
+          id,
+          workflow,
+          inputs,
+          background === 'preferred',
+          options,
+        );
         if (snapshot) {
           setRun(snapshot);
           if (snapshot.status === 'running') {
