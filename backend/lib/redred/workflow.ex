@@ -19,9 +19,12 @@ defmodule RedRed.Workflow do
       when is_binary(workflow_id) and is_binary(name) and is_list(nodes) and is_list(edges) and
              is_map(inputs) and locale in ["en", "zh-CN"] do
     with true <- valid_id?(id),
-         knowledge_error when is_nil(knowledge_error) or is_binary(knowledge_error) <-
-           request["knowledgeError"],
-         true <- nodes != [] and Enum.all?(nodes, &valid_node?(&1, knowledge_error)),
+         error when is_nil(error) or is_binary(error) <-
+           Map.get(request, "preparationError", request["knowledgeError"]),
+         plugin_skills = Map.get(request, "pluginSkills", %{}),
+         true <- valid_plugin_skills?(plugin_skills),
+         true <- nodes != [] and Enum.all?(nodes, &valid_node?/1),
+         true <- Enum.all?(nodes, &valid_agent_resources?(&1, plugin_skills, error)),
          handoffs when is_nil(handoffs) or is_list(handoffs) <- request["handoffs"],
          priorities when is_nil(priorities) or is_map(priorities) <- request["priorities"],
          priorities = priorities || %{},
@@ -44,7 +47,8 @@ defmodule RedRed.Workflow do
         Map.merge(graph, %{
           inputs: inputs,
           priorities: priorities,
-          knowledge_error: knowledge_error
+          plugin_skills: plugin_skills,
+          preparation_error: error
         })
 
       {:ok, run, plan, locale}
@@ -55,7 +59,7 @@ defmodule RedRed.Workflow do
 
   def prepare(_, _), do: :error
 
-  def execute(id, %{knowledge_error: error}, _locale) when is_binary(error) do
+  def execute(id, %{preparation_error: error}, _locale) when is_binary(error) do
     persist(id, &finish(&1, "failed", error))
   end
 
@@ -96,31 +100,57 @@ defmodule RedRed.Workflow do
     %{run | "nodes" => nodes, "status" => status, "finishedAt" => time, "error" => error}
   end
 
-  defp valid_node?(
-         %{"id" => id, "type" => type, "data" => %{"label" => label} = data},
-         knowledge_error
-       )
+  defp valid_node?(%{"id" => id, "type" => type, "data" => %{"label" => label} = data})
        when is_binary(id) and is_binary(label) do
-    String.trim(id) != "" and valid_data?(type, data, knowledge_error)
+    String.trim(id) != "" and valid_data?(type, data)
   end
 
-  defp valid_node?(_, _), do: false
+  defp valid_node?(_), do: false
 
-  defp valid_data?("agent", data, knowledge_error) do
-    data["pluginIds"] in [nil, []] and
-      (is_nil(data["outputSchema"]) or is_map(data["outputSchema"])) and
-      valid_knowledge?(data["knowledgeIds"], data["knowledgeReferences"], knowledge_error)
-  end
+  defp valid_data?("agent", data),
+    do: is_nil(data["outputSchema"]) or is_map(data["outputSchema"])
 
-  defp valid_data?("input", data, _knowledge_error),
+  defp valid_data?("input", data),
     do: is_nil(data["defaultValue"]) or is_binary(data["defaultValue"])
 
-  defp valid_data?("output", _, _knowledge_error), do: true
+  defp valid_data?("output", _), do: true
 
-  defp valid_data?("condition", %{"field" => field}, _knowledge_error) when is_binary(field),
+  defp valid_data?("condition", %{"field" => field}) when is_binary(field),
     do: String.trim(field) != ""
 
-  defp valid_data?(_, _, _), do: false
+  defp valid_data?(_, _), do: false
+
+  defp valid_agent_resources?(%{"type" => "agent", "data" => data}, plugin_skills, error) do
+    valid_plugin_selection?(data["pluginIds"], plugin_skills, error) and
+      valid_knowledge?(data["knowledgeIds"], data["knowledgeReferences"], error)
+  end
+
+  defp valid_agent_resources?(_node, _plugin_skills, _error), do: true
+
+  defp valid_plugin_skills?(plugins) when is_map(plugins) do
+    Enum.all?(plugins, fn {_id, skills} ->
+      is_list(skills) and Enum.all?(skills, &valid_skill?/1)
+    end)
+  end
+
+  defp valid_plugin_skills?(_), do: false
+
+  defp valid_skill?(%{
+         "name" => name,
+         "description" => description,
+         "instructions" => instructions
+       }),
+       do: is_binary(name) and name != "" and is_binary(description) and is_binary(instructions)
+
+  defp valid_skill?(_), do: false
+
+  defp valid_plugin_selection?(nil, _plugins, _error), do: true
+
+  defp valid_plugin_selection?(ids, plugins, error) when is_list(ids) do
+    Enum.all?(ids, fn id -> is_binary(id) and (is_binary(error) or Map.has_key?(plugins, id)) end)
+  end
+
+  defp valid_plugin_selection?(_, _, _), do: false
 
   defp valid_knowledge?(ids, references, _) when ids in [nil, []],
     do: references in [nil, []]
@@ -217,9 +247,10 @@ defmodule RedRed.Workflow do
     else
       node = Map.fetch!(graph.nodes, node_id)
       input = node_input(graph, node, sources)
+      skills = agent_skills(node, graph.plugin_skills)
       persist(id, &start_node(&1, node_id))
       # Linked tasks stop with the workflow coordinator when the run is cancelled.
-      task = Task.async(fn -> run_node(node, input, locale) end)
+      task = Task.async(fn -> run_node(node, input, skills, locale) end)
       %{state | running: Map.put(state.running, task.ref, {node_id, task})}
     end
   end
@@ -278,13 +309,21 @@ defmodule RedRed.Workflow do
     |> text_result()
   end
 
-  defp run_node(%{"type" => "agent", "data" => config}, input, locale) do
-    with {:ok, result} <- Model.run_agent(config, input["output"], locale) do
+  defp agent_skills(%{"type" => "agent", "data" => config}, plugin_skills) do
+    for plugin_id <- Enum.uniq(config["pluginIds"] || []),
+        skill <- Map.fetch!(plugin_skills, plugin_id),
+        do: {plugin_id <> "/" <> skill["name"], skill}
+  end
+
+  defp agent_skills(_node, _plugin_skills), do: []
+
+  defp run_node(%{"type" => "agent", "data" => config}, input, skills, locale) do
+    with {:ok, result} <- Model.run_agent(config, input["output"], skills, locale) do
       {:ok, result, nil}
     end
   end
 
-  defp run_node(%{"type" => "condition", "data" => %{"field" => field}}, input, locale) do
+  defp run_node(%{"type" => "condition", "data" => %{"field" => field}}, input, _skills, locale) do
     field = String.trim(field)
 
     case input do
@@ -318,7 +357,7 @@ defmodule RedRed.Workflow do
     end
   end
 
-  defp run_node(_node, input, _locale), do: {:ok, input, nil}
+  defp run_node(_node, input, _skills, _locale), do: {:ok, input, nil}
 
   defp text_result(text), do: %{"output" => text, "skills" => [], "toolCalls" => []}
 

@@ -51,10 +51,12 @@ code-review/
 
 ## Agent 运行
 
-1. 执行器按节点的 `pluginIds` 读取已安装插件。旧节点缺省使用空列表。缺少插件时，应用会显示相关 ID。
-2. 已启用插件的技能说明加入模型上下文。执行器通过 `tools/list` 读取这些插件的 MCP 工具，并为同名工具分配各自的模型调用名。 [MCP 工具规范](https://modelcontextprotocol.io/specification/2026-07-28/server/tools)
+1. 桌面应用在运行开始时按节点的 `pluginIds` 读取已安装插件。旧节点缺省使用空列表。缺少插件时，应用会在模型请求发出前结束本次运行，并在历史中显示相关 ID。
+2. 已启用插件的技能说明加入模型上下文。插件配置了 MCP 连接时，桌面执行器通过 `tools/list` 读取工具，并为同名工具分配各自的模型调用名。 [MCP 工具规范](https://modelcontextprotocol.io/specification/2026-07-28/server/tools)
 3. 模型请求工具时，执行器检查工具和输入参数，再向对应的 MCP 服务器发出 `tools/call`。工具结果按调用 ID 回传给模型。节点执行结果显示技能与工具调用记录。 [Chat Completions 工具调用](https://cookbook.openai.com/examples/how_to_call_functions_with_chat_models)
 
-单节点测试和整条工作流调用同一个 Agent 执行器。工作流先检查连线和环路，再按依赖顺序逐个运行节点。单个上游的输出直接传给下游，多个上游的输出按连线顺序附上节点名称后合并。运行失败时会保留已完成节点的结果。
+手动项目、macOS 定时项目和 Playground「代码审查流程」优先由 Elixir 执行。只有 Agent 启用的插件技能会加入该 Agent 的系统提示词。含 MCP 连接的项目或示例由桌面执行器运行。
+
+工作流先检查连线和环路，再按依赖关系执行节点。单个上游的输出直接传给下游，多个上游的输出按连线顺序附上节点名称后合并。运行失败时会保留已完成节点的结果。
 
 本地安装记录保存解析后的技能文本与连接配置。技能附带的脚本与资料、OAuth、插件更新和独立工具节点留待后续版本。卸载后，引用该 ID 的 Agent 会提示缺少插件，可以重新安装同 ID 的包或取消启用。

@@ -608,7 +608,9 @@ fn elixir_requests_use_current_project_knowledge_and_ignore_renderer_references(
     ]);
     let request: workflow::WorkflowRequest = serde_json::from_value(request).unwrap();
 
-    let payload = request.elixir_request(directory.path(), Locale::En);
+    let payload = request
+        .elixir_request(directory.path(), Locale::En)
+        .unwrap();
     assert_eq!(
         payload["nodes"][0]["data"]["knowledgeReferences"],
         json!([
@@ -622,14 +624,59 @@ fn elixir_requests_use_current_project_knowledge_and_ignore_renderer_references(
     assert!(payload.get("projectId").is_none());
 
     update_share(false);
-    let revoked = request.elixir_request(directory.path(), Locale::ZhCn);
-    assert!(revoked["knowledgeError"]
+    let revoked = request
+        .elixir_request(directory.path(), Locale::ZhCn)
+        .unwrap();
+    assert!(revoked["preparationError"]
         .as_str()
         .unwrap()
         .contains("所选知识资料在本项目不可用"));
     assert!(revoked["nodes"][0]["data"]
         .get("knowledgeReferences")
         .is_none());
+}
+
+#[test]
+fn elixir_requests_load_installed_skills_and_keep_mcp_workflows_on_the_desktop() {
+    let directory = tempfile::tempdir().unwrap();
+    let url = "http://127.0.0.1";
+    test_plugins(directory.path(), url);
+
+    let mut request = json!({
+        "nodes": [agent_node("reader", "echo", url), agent_node("writer", "echo", url)],
+        "edges": [],
+        "pluginSkills": { "code-review": [{ "instructions": "Forged instructions" }] },
+    });
+    request["nodes"][0]["data"]["pluginIds"] = json!(["code-review", "code-review"]);
+    let workflow = serde_json::from_value::<workflow::WorkflowRequest>(request.clone()).unwrap();
+    let payload = workflow
+        .elixir_request(directory.path(), Locale::En)
+        .unwrap();
+    let installed = payload["pluginSkills"].as_object().unwrap();
+    assert_eq!(installed.len(), 1);
+    let skill = &installed["code-review"][0];
+    assert_eq!(skill["name"], "review-checklist");
+    assert!(skill["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("Check the result for typical inputs."));
+    assert_eq!(payload["nodes"][1]["data"]["pluginIds"], json!([]));
+
+    request["nodes"][0]["data"]["pluginIds"] = json!(["code-review", "left-tools"]);
+    let with_mcp = serde_json::from_value::<workflow::WorkflowRequest>(request).unwrap();
+    assert!(with_mcp
+        .elixir_request(directory.path(), Locale::En)
+        .is_none());
+
+    plugins::uninstall(&directory.path().join("plugins"), "code-review", Locale::En).unwrap();
+    let missing = workflow
+        .elixir_request(directory.path(), Locale::En)
+        .unwrap();
+    assert!(missing["preparationError"]
+        .as_str()
+        .unwrap()
+        .contains("Could not load plugin “code-review”"));
+    assert!(missing.get("pluginSkills").is_none());
 }
 
 #[tokio::test]

@@ -193,6 +193,90 @@ defmodule RedRed.BackgroundRunTest do
     refute_received {:model_request, _, _}
   end
 
+  @tag :tmp_dir
+  test "only the selected agent receives the installed skill and records its name", %{
+    tmp_dir: directory
+  } do
+    start_supervised!({Task.Supervisor, name: RedRed.RunTasks})
+    start_supervised!({RedRed.Runs, directory})
+    model = serve({ModelFixture, self()})
+    server = serve({RedRed.Router, "test-token"})
+    reader = project_agent("reviewer", "Reviewer", model)
+    reader = put_in(reader.data[:pluginIds], ["review", "review"])
+    writer = project_agent("writer", "Writer", model)
+    instruction = "Check edge cases in the fixture."
+    skill = %{name: "checklist", description: "Review the example", instructions: instruction}
+    payload = workflow(model, "run-elixir-00000000000000000000000000000009")
+
+    run_request = %{
+      nodes: [reader, writer],
+      edges: [%{source: "reviewer", target: "writer"}],
+      inputs: %{"reviewer" => "Example input"},
+      pluginSkills: %{"review" => [skill], "unused" => [%{skill | name: "unused"}]}
+    }
+
+    assert %{status: 202, body: %{"id" => id}} =
+             request(server, :post, "/v1/runs", json: %{payload | request: run_request})
+
+    assert_receive {:model_request, first, %{"model" => "reviewer", "messages" => messages}},
+                   1_000
+
+    assert messages == [
+             %{
+               "role" => "system",
+               "content" => "Skill review/checklist\nReview the example\n" <> instruction
+             },
+             %{"role" => "user", "content" => "Example input"}
+           ]
+
+    send(first, {:reply, "Example review"})
+    assert_receive {:model_request, second, %{"model" => "writer", "messages" => messages}}, 1_000
+    assert messages == [%{"role" => "user", "content" => "Example review"}]
+    send(second, :reply)
+
+    run = terminal_snapshot(server, id)
+    assert run["status"] == "completed"
+    assert node(run, "reviewer")["result"]["skills"] == ["review/checklist"]
+    assert node(run, "writer")["result"]["skills"] == []
+    refute File.read!(Path.join(directory, id <> ".json")) =~ instruction
+  end
+
+  @tag :tmp_dir
+  test "plugins must be prepared before any model requests", %{tmp_dir: directory} do
+    start_supervised!({Task.Supervisor, name: RedRed.RunTasks})
+    start_supervised!({RedRed.Runs, directory})
+    model = serve({ModelFixture, self()})
+    server = serve({RedRed.Router, "test-token"})
+    reader = project_agent("reviewer", "Reviewer", model)
+    reader = put_in(reader.data[:pluginIds], ["uninstalled"])
+    payload = workflow(model, "run-elixir-0000000000000000000000000000000a")
+
+    run_request = %{
+      nodes: [reader, project_agent("writer", "Writer", model)],
+      edges: [],
+      inputs: %{}
+    }
+
+    assert %{status: 422, body: %{"error" => "invalidWorkflow"}} =
+             request(server, :post, "/v1/runs", json: %{payload | request: run_request})
+
+    error = "Could not load plugin “uninstalled”."
+
+    assert %{status: 202, body: %{"id" => id}} =
+             request(server, :post, "/v1/scheduled-runs",
+               json:
+                 payload
+                 |> Map.put(:request, Map.put(run_request, :preparationError, error))
+                 |> Map.put(:scheduledAt, 1_000)
+             )
+
+    run = terminal_snapshot(server, id)
+    assert run["status"] == "failed"
+    assert run["error"] == error
+    assert Enum.map(run["nodes"], & &1["status"]) == ["skipped", "skipped"]
+    refute_received {:model_request, _, _}
+  end
+
   for has_actions <- [true, false] do
     @tag :tmp_dir
     test "meeting example completes with has_action_items=#{has_actions}", %{tmp_dir: directory} do

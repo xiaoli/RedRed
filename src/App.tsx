@@ -16,7 +16,7 @@ import { useKnowledgeDocuments } from './hooks/useKnowledgeDocuments';
 import { useWorkflowRun } from './hooks/useWorkflowRun';
 import { createWorkflowRunRequest, exportWorkflow, importWorkflow, installCodeReviewExamplePlugin, listPlugins, syncProjectSchedules } from './lib/api';
 import { asError, errorText, useLocaleStore, useMessages, type Message } from './lib/i18n';
-import { meetingExampleId } from './lib/workflowExamples';
+import { codeReviewExampleId, meetingExampleId } from './lib/workflowExamples';
 import { createId } from './lib/workflowFile';
 import { compileProjectRun, validateLink } from './lib/workflowLinks';
 import { examplesProjectId, frameId, personalProjectId, placementKey, type WorkspaceSelection } from './lib/workspaceLayout';
@@ -116,7 +116,7 @@ function App() {
     }];
   }), [projects, savedWorkflows, placements, links, projectText.personal, systemConfig]);
   const runTarget = currentWorkflow ?? projectGraph?.run?.workflow;
-  const missingExamplePlugin = isExample && currentWorkflow?.id === 'code-review' && plugins?.every((plugin) => plugin.id !== 'code-review');
+  const missingExamplePlugin = isExample && currentWorkflow?.id === codeReviewExampleId && plugins?.every((plugin) => plugin.id !== 'code-review');
 
   if (selectedNodeId !== null && !selectedNode) setSelectedNodeId(null);
 

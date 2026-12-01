@@ -16,12 +16,14 @@ defmodule RedRed.Model do
     end
   end
 
-  def run_agent(config, input, locale) do
+  def run_agent(config, input, skills, locale) do
     schema = config["outputSchema"]
 
     with {:ok, validator} <- build_validator(schema),
-         {:ok, message} <- complete(config, messages(config, input, schema, locale), 90_000) do
-      agent_result(message, validator)
+         {:ok, message} <-
+           complete(config, messages(config, input, skills, schema, locale), 90_000),
+         {:ok, result} <- agent_result(message, validator) do
+      {:ok, Map.put(result, "skills", Enum.map(skills, &elem(&1, 0)))}
     end
     |> case do
       {:ok, result} -> {:ok, result}
@@ -38,7 +40,14 @@ defmodule RedRed.Model do
     end
   end
 
-  defp messages(config, input, schema, locale) do
+  defp messages(config, input, skills, schema, locale) do
+    skill_heading = localized(locale, "Skill", "技能")
+
+    skill_instructions =
+      Enum.map(skills, fn {label, skill} ->
+        "#{skill_heading} #{label}\n#{skill["description"]}\n#{skill["instructions"]}"
+      end)
+
     schema_instruction =
       if schema do
         localized(
@@ -64,8 +73,12 @@ defmodule RedRed.Model do
           {nil, input}
       end
 
+    system_parts =
+      [config["role"], config["systemPrompt"]] ++
+        skill_instructions ++ [schema_instruction, knowledge_instruction]
+
     system =
-      [config["role"], config["systemPrompt"], schema_instruction, knowledge_instruction]
+      system_parts
       |> Enum.filter(&(is_binary(&1) and String.trim(&1) != ""))
       |> Enum.join("\n\n")
 
@@ -80,7 +93,7 @@ defmodule RedRed.Model do
   defp agent_result(message, validator) do
     with {:ok, output} <- reply_text([message["content"]]),
          {:ok, extra} <- structured_output(output, validator) do
-      {:ok, Map.merge(%{"output" => output, "skills" => [], "toolCalls" => []}, extra)}
+      {:ok, Map.merge(%{"output" => output, "toolCalls" => []}, extra)}
     end
   end
 

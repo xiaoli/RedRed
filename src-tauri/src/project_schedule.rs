@@ -244,48 +244,46 @@ async fn dispatch(
 
     let active = app.state::<ActiveWorkflow>();
     if let ScheduleQueue::Elixir(backend) = &queue {
-        if plan.request.supports_elixir() {
-            let Some(guard) = active.try_start(&elixir_id) else {
+        let Some(guard) = active.try_start(&elixir_id) else {
+            return;
+        };
+        let identity = trigger.identity(elixir_id, &plan);
+        match backend
+            .start_run(
+                &directory,
+                &identity,
+                &plan.request,
+                plan.locale,
+                trigger.source(),
+            )
+            .await
+        {
+            Ok(run) => {
+                acknowledge(&queue, &directory, &trigger.run_id).await;
+                let _ = app.emit("project-schedule-activity", ());
+                if run.summary.status == RunStatus::Running {
+                    crate::watch_elixir_run(backend, &guard).await;
+                }
+                drop(guard);
+                let _ = app.emit("project-schedule-activity", ());
                 return;
-            };
-            let identity = trigger.identity(elixir_id, &plan);
-            match backend
-                .start_run(
-                    &directory,
-                    &identity,
-                    &plan.request,
-                    plan.locale,
-                    trigger.source(),
-                )
-                .await
-            {
-                Ok(run) => {
-                    acknowledge(&queue, &directory, &trigger.run_id).await;
-                    let _ = app.emit("project-schedule-activity", ());
-                    if run.summary.status == RunStatus::Running {
-                        crate::watch_elixir_run(backend, &guard).await;
+            }
+            Err(error) if error.workflow_rejected() => {}
+            Err(error) => {
+                let response_lost = matches!(&error, Error::RequestFailed);
+                eprintln!(
+                    "Could not start a scheduled run: {}",
+                    error.message(Locale::En)
+                );
+                // The service may have accepted the run before the response was lost.
+                if response_lost {
+                    crate::watch_elixir_run(backend, &guard).await;
+                    if history::exists(&service.history_directory(), &identity.id) {
+                        acknowledge(&queue, &directory, &trigger.run_id).await;
+                        let _ = app.emit("project-schedule-activity", ());
                     }
-                    drop(guard);
-                    let _ = app.emit("project-schedule-activity", ());
-                    return;
                 }
-                Err(error) if error.workflow_rejected() => {}
-                Err(error) => {
-                    let response_lost = matches!(&error, Error::RequestFailed);
-                    eprintln!(
-                        "Could not start a scheduled run: {}",
-                        error.message(Locale::En)
-                    );
-                    // The service may have accepted the run before the response was lost.
-                    if response_lost {
-                        crate::watch_elixir_run(backend, &guard).await;
-                        if history::exists(&service.history_directory(), &identity.id) {
-                            acknowledge(&queue, &directory, &trigger.run_id).await;
-                            let _ = app.emit("project-schedule-activity", ());
-                        }
-                    }
-                    return;
-                }
+                return;
             }
         }
     }

@@ -300,10 +300,9 @@ impl Backend {
         locale: Locale,
         trigger: RunTrigger,
     ) -> Result<WorkflowRun, Error> {
-        if !request.supports_elixir() {
+        let Some(request) = request.elixir_request(directory, locale) else {
             return Err(Error::Response(json!({ "error": "unsupportedWorkflow" })));
-        }
-        let request = request.elixir_request(directory, locale);
+        };
         let mut payload = json!({ "run": run, "request": request, "locale": locale });
         let path = match trigger {
             RunTrigger::Manual => "/v1/runs",

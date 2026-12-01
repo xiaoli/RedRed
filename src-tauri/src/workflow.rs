@@ -32,13 +32,6 @@ pub struct WorkflowRequest {
 }
 
 impl WorkflowRequest {
-    pub(crate) fn supports_elixir(&self) -> bool {
-        self.nodes.iter().all(|node| match &node.kind {
-            NodeKind::Agent { config, .. } => config.plugin_ids.is_empty(),
-            _ => true,
-        })
-    }
-
     fn read_knowledge(&self, directory: &Path, locale: Locale) -> Result<Catalog, String> {
         if self.nodes.iter().any(|node| {
             matches!(&node.kind, NodeKind::Agent { config, .. } if !config.knowledge_ids.is_empty())
@@ -49,25 +42,40 @@ impl WorkflowRequest {
         }
     }
 
-    pub(crate) fn elixir_request(&self, directory: &Path, locale: Locale) -> Value {
+    pub(crate) fn elixir_request(&self, directory: &Path, locale: Locale) -> Option<Value> {
+        let installed = resolve_plugins(self, &directory.join("plugins"), locale);
+        if installed
+            .as_ref()
+            .is_ok_and(|plugins| plugins.iter().any(|plugin| !plugin.connections.is_empty()))
+        {
+            return None;
+        }
+
         let mut request = json!(self);
-        let result = self.read_knowledge(directory, locale).and_then(|catalog| {
+        let result = installed.and_then(|plugins| {
+            let catalog = self.read_knowledge(directory, locale)?;
             let references = prepare_knowledge(self, &catalog, locale)?;
             let nodes = request["nodes"]
                 .as_array_mut()
                 .expect("serialized workflow nodes");
-            // Retain the selections so older releases reject workflows that require references.
             for (node, references) in nodes.iter_mut().zip(references) {
                 if !references.is_empty() {
                     node["data"]["knowledgeReferences"] = json!(references);
                 }
             }
+            if !plugins.is_empty() {
+                let skills = plugins
+                    .into_iter()
+                    .map(|plugin| (plugin.name, plugin.skills))
+                    .collect::<HashMap<_, _>>();
+                request["pluginSkills"] = json!(skills);
+            }
             Ok(())
         });
         if let Err(error) = result {
-            request["knowledgeError"] = json!(error);
+            request["preparationError"] = json!(error);
         }
-        request
+        Some(request)
     }
 }
 
