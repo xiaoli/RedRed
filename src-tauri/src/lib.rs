@@ -172,21 +172,48 @@ fn validate_agent_output_schema(schema: serde_json::Value, locale: Locale) -> Re
 #[tauri::command]
 async fn execute_agent_node(
     app: AppHandle,
+    backend: State<'_, ElixirService>,
     config: agent::AgentConfig,
     user_message: String,
     project_id: Option<String>,
     locale: Locale,
 ) -> Result<agent::AgentResult, String> {
     let directory = app_data_directory(&app)?;
+    run_agent_preview(
+        &directory,
+        &backend,
+        &config,
+        &user_message,
+        project_id.as_deref(),
+        locale,
+    )
+    .await
+}
+
+async fn run_agent_preview(
+    directory: &Path,
+    backend: &ElixirService,
+    config: &agent::AgentConfig,
+    user_message: &str,
+    project_id: Option<&str>,
+    locale: Locale,
+) -> Result<agent::AgentResult, String> {
     let catalog = if config.knowledge_ids.is_empty() {
         knowledge::Catalog::default()
     } else {
-        workflow_library::read_knowledge(&directory, locale)?
+        workflow_library::read_knowledge(directory, locale)?
     };
-    let references = catalog.resolve(project_id.as_deref(), &config.knowledge_ids, locale)?;
+    let references = catalog.resolve(project_id, &config.knowledge_ids, locale)?;
     let installed = plugins::resolve(&directory.join("plugins"), &config.plugin_ids, locale)?;
+    if let Some(result) = backend
+        .preview_agent(config, user_message, &installed, &references, locale)
+        .await?
+    {
+        return Ok(result);
+    }
+
     let selected = installed.iter().collect::<Vec<_>>();
-    agent::execute(&config, &user_message, &selected, &references, locale).await
+    agent::execute(config, user_message, &selected, &references, locale).await
 }
 
 #[tauri::command]
@@ -201,7 +228,7 @@ async fn test_model_connection(
             .await
             .map(|_| ())
             .map_err(|error| match error {
-                elixir_backend::Error::Response(value) if value.get("kind").is_some() => value,
+                elixir_backend::Error::Response { body, .. } if body.get("kind").is_some() => body,
                 _ => unavailable(),
             }),
         None => agent::test_model_connection(&config, agent::MODEL_CONNECTION_TIMEOUT)
@@ -273,7 +300,7 @@ async fn watch_elixir_run(backend: &elixir_backend::Backend, guard: &RunGuard) {
         {
             Ok(run) if run.summary.status != workflow::RunStatus::Running => return,
             Err(Error::Unavailable) => return,
-            Err(Error::Response(value)) if value["error"] == "notFound" => return,
+            Err(Error::Response { body, .. }) if body["error"] == "notFound" => return,
             _ => tokio::time::sleep(Duration::from_millis(750)).await,
         }
     }

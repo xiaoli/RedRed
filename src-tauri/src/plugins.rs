@@ -1,7 +1,7 @@
 use crate::locale::{message, Locale};
 use reqwest::{header, Url};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, HashSet},
     fs::{self, File},
@@ -486,4 +486,26 @@ pub fn resolve(directory: &Path, names: &[String], locale: Locale) -> Result<Vec
             Ok(plugin)
         })
         .collect()
+}
+
+pub(crate) fn attach_for_elixir(request: &mut Value, plugins: &[Plugin]) {
+    let mut skills = Map::new();
+    let mut mcp = Map::new();
+    for plugin in plugins {
+        if plugin.connections.is_empty() {
+            skills.insert(plugin.name.clone(), json!(plugin.skills));
+        } else {
+            // Older backends reject a selection whose skill entry is absent.
+            mcp.insert(
+                plugin.name.clone(),
+                json!({ "skills": plugin.skills, "connections": plugin.connections }),
+            );
+        }
+    }
+    if !skills.is_empty() {
+        request["pluginSkills"] = Value::Object(skills);
+    }
+    if !mcp.is_empty() {
+        request["mcpPlugins"] = Value::Object(mcp);
+    }
 }

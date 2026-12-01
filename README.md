@@ -31,7 +31,7 @@ RedRed 默认使用英文。通过顶部工具栏的语言菜单即可切换为�
 - **Project knowledge** 是保存在本机的 UTF-8 文本资料。用户明确决定 Agent 可以读取哪些属于当前项目或已共享到当前项目的资料。知识资料在运行时随任务内容发送给模型服务。
 - **Plugin** 是从目录安装的扩展包，可以包含 `SKILL.md` 技能和 MCP 连接。技能提供工作说明，MCP 连接把服务器上的可调用工具提供给 Agent。 [插件设计与格式](docs/AGENT_PLUGINS_DESIGN.md)
 
-macOS 安装包内的 Elixir 后台负责计算每日触发时间和保存待运行任务。手动运行工作流、运行项目和 macOS 定时项目都优先使用 Elixir。桌面端检查资料授权并读取已启用的插件，Elixir 为每个 Agent 加载其技能、发现 MCP 工具并校验调用参数。 [插件运行方式](docs/AGENT_PLUGINS_DESIGN.md#agent-运行)
+macOS 安装包内的 Elixir 后台负责计算每日触发时间和保存待运行任务。试跑 Agent、手动运行工作流和项目，以及 macOS 的定时项目，都优先使用 Elixir。桌面端检查资料授权并读取已启用的插件，Elixir 为每个 Agent 加载其技能、发现 MCP 工具并校验调用参数。 [插件运行方式](docs/AGENT_PLUGINS_DESIGN.md#agent-运行)
 
 工作流可以导入和导出为 JSON。导入会添加到当前项目，或添加到默认的「我的工作流」。导出文件包含节点、工作流内部连线、输出 Schema、模型引用和插件 ID。项目归属、交接连线和视角保存在本机工作区。模型凭据与 MCP 配置存放在当前安装的应用中。运行时，RedRed 会把输入和输出 Schema 发给所选模型，并按工具调用把参数发给对应的 MCP 服务器。
 

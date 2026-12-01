@@ -1,11 +1,14 @@
 use crate::{
+    agent::{AgentConfig, AgentResult},
     history,
+    knowledge::Reference,
     locale::Locale,
+    plugins::{self, Plugin},
     project_schedule::SCHEDULE_FILE,
     workflow::{RunIdentity, RunTrigger, WorkflowRequest, WorkflowRun},
 };
 use hmac::{Hmac, Mac};
-use reqwest::{redirect::Policy, Client, Method, StatusCode};
+use reqwest::{redirect::Policy, Client, ClientBuilder, Method, StatusCode};
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 use sha2::Sha256;
@@ -21,15 +24,22 @@ use std::{
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+const AGENT_PREVIEW: &str = "/v1/agent-preview";
 
-static CLIENT: LazyLock<Result<Client, reqwest::Error>> = LazyLock::new(|| {
+fn local_client() -> ClientBuilder {
     Client::builder()
         .no_proxy()
         .redirect(Policy::none())
         .connect_timeout(Duration::from_secs(1))
-        .timeout(Duration::from_secs(5))
-        .build()
-});
+}
+
+static CLIENT: LazyLock<Result<Client, reqwest::Error>> =
+    LazyLock::new(|| local_client().timeout(Duration::from_secs(5)).build());
+
+// A preview may perform several model and MCP requests. The backend sends
+// heartbeat chunks while it works, so only time out if the connection stalls.
+static PREVIEW_CLIENT: LazyLock<Result<Client, reqwest::Error>> =
+    LazyLock::new(|| local_client().read_timeout(Duration::from_secs(10)).build());
 
 #[derive(Deserialize)]
 pub(crate) struct Backend {
@@ -42,20 +52,36 @@ pub(crate) enum Error {
     Unavailable,
     VerificationFailed,
     RequestFailed,
-    Response(Value),
+    Response { status: StatusCode, body: Value },
 }
 
 impl Error {
     pub(crate) fn workflow_rejected(&self) -> bool {
-        matches!(self, Self::Response(value) if matches!(
-            value["error"].as_str(),
+        matches!(self, Self::Response { body, .. } if matches!(
+            body["error"].as_str(),
             Some("unsupportedWorkflow" | "invalidWorkflow" | "requestTooLarge")
         ))
     }
 
+    fn preview_not_started(&self) -> bool {
+        match self {
+            Self::Unavailable | Self::VerificationFailed => true,
+            Self::Response { status, body } => matches!(
+                (*status, body["error"].as_str()),
+                (StatusCode::NOT_FOUND, Some("notFound"))
+                    | (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        Some("invalidAgentPreview")
+                    )
+                    | (StatusCode::PAYLOAD_TOO_LARGE, Some("requestTooLarge"))
+            ),
+            Self::RequestFailed => false,
+        }
+    }
+
     pub(crate) fn message(self, locale: Locale) -> String {
         let name = match &self {
-            Self::Response(value) => value.get("error").and_then(Value::as_str),
+            Self::Response { body, .. } => body.get("error").and_then(Value::as_str),
             Self::Unavailable | Self::VerificationFailed | Self::RequestFailed => None,
         };
         locale
@@ -79,6 +105,13 @@ impl Error {
             )
             .into()
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum AgentPreviewResponse {
+    Result(AgentResult),
+    Error(String),
 }
 
 pub(crate) fn is_run_id(id: &str) -> bool {
@@ -170,6 +203,42 @@ impl Service {
 
     pub(crate) async fn required(&self) -> Result<Backend, Error> {
         self.discover().await?.ok_or(Error::Unavailable)
+    }
+
+    pub(crate) async fn preview_agent(
+        &self,
+        config: &AgentConfig,
+        input: &str,
+        installed: &[Plugin],
+        references: &[Reference<'_>],
+        locale: Locale,
+    ) -> Result<Option<AgentResult>, String> {
+        let result = async {
+            let backend = self.required().await?;
+            let mut payload = json!({ "config": config, "input": input, "locale": locale });
+            if !references.is_empty() {
+                payload["config"]["knowledgeReferences"] = json!(references);
+            }
+            plugins::attach_for_elixir(&mut payload, installed);
+            backend
+                .request(Method::POST, AGENT_PREVIEW, Some(payload))
+                .await
+        }
+        .await;
+
+        match result {
+            Ok(AgentPreviewResponse::Result(agent)) => Ok(Some(agent)),
+            Ok(AgentPreviewResponse::Error(error)) => Err(error),
+            Err(error) if error.preview_not_started() => Ok(None),
+            // The model may have already called a tool when a reply is lost.
+            Err(Error::RequestFailed) => Err(locale
+                .text(
+                    "The Agent test connection was interrupted. Check whether any tools ran before trying again.",
+                    "Agent 试跑连接中断。再次试跑前，请确认相关工具是否已经执行。",
+                )
+                .into()),
+            Err(error) => Err(error.message(locale)),
+        }
     }
 
     pub(crate) fn shutdown(&self) {
@@ -272,6 +341,11 @@ impl Backend {
         let client = CLIENT.as_ref().map_err(|_| Error::Unavailable)?;
         let origin = format!("http://127.0.0.1:{}", self.port);
         self.verify(client, &origin).await?;
+        let client = if path == AGENT_PREVIEW {
+            PREVIEW_CLIENT.as_ref().map_err(|_| Error::Unavailable)?
+        } else {
+            client
+        };
         let mut request = client
             .request(method, format!("{origin}{path}"))
             .bearer_auth(&self.token);
@@ -282,14 +356,16 @@ impl Backend {
             request = request.json(&body);
         }
         let response = request.send().await.map_err(|_| Error::RequestFailed)?;
-        if response.status().is_success() {
+        let status = response.status();
+        if status.is_success() {
             return response.json().await.map_err(|_| Error::RequestFailed);
         }
-        if response.status() == StatusCode::PAYLOAD_TOO_LARGE {
-            return Err(Error::Response(json!({ "error": "requestTooLarge" })));
-        }
-        let value = response.json().await.map_err(|_| Error::RequestFailed)?;
-        Err(Error::Response(value))
+        let body = if status == StatusCode::PAYLOAD_TOO_LARGE {
+            json!({ "error": "requestTooLarge" })
+        } else {
+            response.json().await.map_err(|_| Error::RequestFailed)?
+        };
+        Err(Error::Response { status, body })
     }
 
     pub(crate) async fn start_run(
@@ -338,5 +414,92 @@ impl Backend {
             .map_err(|_| Error::Unavailable)?;
         mac.update(challenge.as_bytes());
         mac.verify_slice(&signature).map_err(|_| Error::Unavailable)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        extract::Path as RoutePath,
+        response::IntoResponse,
+        routing::{get, post},
+        Json, Router,
+    };
+
+    const TOKEN: &str = "local-agent-preview-fixture-token-000000000";
+
+    #[tokio::test]
+    async fn agent_preview_uses_rust_only_when_the_backend_did_not_start_it() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let router = Router::new()
+            .route(
+                "/v1/identity/{challenge}",
+                get(|RoutePath(challenge): RoutePath<String>| async move {
+                    let mut mac = Hmac::<Sha256>::new_from_slice(TOKEN.as_bytes()).unwrap();
+                    mac.update(challenge.as_bytes());
+                    Json(<[u8; 32]>::from(mac.finalize().into_bytes()))
+                }),
+            )
+            .route(
+                AGENT_PREVIEW,
+                post(|Json(request): Json<Value>| async move {
+                    match request["input"].as_str().unwrap() {
+                        "older backend" => {
+                            (StatusCode::NOT_FOUND, Json(json!({ "error": "notFound" })))
+                                .into_response()
+                        }
+                        "unsupported configuration" => (
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            Json(json!({ "error": "invalidAgentPreview" })),
+                        )
+                            .into_response(),
+                        "failed preview" => Json(json!({ "error": "notFound" })).into_response(),
+                        "lost result" => " ".into_response(),
+                        _ => unreachable!(),
+                    }
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(|| async {
+                    Json(json!({ "choices": [{ "message": { "content": "Desktop fallback" } }] }))
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let directory = tempfile::tempdir().unwrap();
+        let backend = Service {
+            directory: directory.path().to_owned(),
+            managed: None,
+        };
+        fs::write(
+            directory.path().join("endpoint.json"),
+            json!({ "port": port, "token": TOKEN }).to_string(),
+        )
+        .unwrap();
+        let config = serde_json::from_value(json!({
+            "modelId": "fixture",
+            "baseUrl": format!("http://127.0.0.1:{port}/v1"),
+            "apiKey": "",
+            "systemPrompt": "",
+        }))
+        .unwrap();
+
+        let run = |input| {
+            crate::run_agent_preview(directory.path(), &backend, &config, input, None, Locale::En)
+        };
+        for input in ["older backend", "unsupported configuration"] {
+            assert_eq!(run(input).await.unwrap().output, "Desktop fallback");
+        }
+        assert_eq!(
+            run("failed preview").await.err().as_deref(),
+            Some("notFound")
+        );
+        assert!(run("lost result")
+            .await
+            .err()
+            .is_some_and(|error| error.contains("test connection was interrupted")));
+        server.abort();
     }
 }

@@ -56,25 +56,7 @@ impl WorkflowRequest {
                         node["data"]["knowledgeReferences"] = json!(references);
                     }
                 }
-                // Older backends reject selections for which they have no skill entry.
-                let mut skills = serde_json::Map::new();
-                let mut mcp_plugins = serde_json::Map::new();
-                for plugin in plugins {
-                    if plugin.connections.is_empty() {
-                        skills.insert(plugin.name, json!(plugin.skills));
-                    } else {
-                        mcp_plugins.insert(
-                            plugin.name,
-                            json!({ "skills": plugin.skills, "connections": plugin.connections }),
-                        );
-                    }
-                }
-                if !skills.is_empty() {
-                    request["pluginSkills"] = json!(skills);
-                }
-                if !mcp_plugins.is_empty() {
-                    request["mcpPlugins"] = json!(mcp_plugins);
-                }
+                plugins::attach_for_elixir(&mut request, &plugins);
                 Ok(())
             });
         if let Err(error) = result {

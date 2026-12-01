@@ -182,6 +182,83 @@ defmodule RedRed.BackgroundRunTest do
   end
 
   @tag :tmp_dir
+  test "an authenticated Agent preview uses selected resources and returns a result outside run history",
+       %{tmp_dir: directory} do
+    start_supervised!({RedRed.Runs, directory})
+    model = serve({ModelFixture, self()})
+    mcp = serve({McpFixture, self()})
+    server = serve({RedRed.Router, "test-token"})
+    payload = agent_preview(model, mcp, "modern")
+
+    assert %{status: 401} =
+             Req.post!(server <> "/v1/agent-preview", json: payload, retry: false)
+
+    assert %{status: 422, body: %{"error" => "invalidAgentPreview"}} =
+             request(server, :post, "/v1/agent-preview",
+               json: put_in(payload.config[:knowledgeReferences], [])
+             )
+
+    refute_received {:model_request, _, _}
+
+    preview = Task.async(fn -> request(server, :post, "/v1/agent-preview", json: payload) end)
+
+    assert_receive {:model_request, first, %{"tools" => [tool], "messages" => [system, input]}},
+                   2_000
+
+    assert system["content"] =~ "技能 notes/formatting"
+    refute system["content"] =~ "Unselected instructions"
+
+    assert JSON.decode!(input["content"]) == %{
+             "task" => payload.input,
+             "references" => [%{"name" => "Project notes", "content" => "Sample agenda"}]
+           }
+
+    call = model_tool_call("preview-call", tool["function"]["name"], "sample")
+    send(first, {:reply_message, %{tool_calls: [call]}})
+
+    assert_receive {:tool_request, _, "modern", %{"arguments" => %{"text" => "sample"}}, _, _},
+                   2_000
+
+    assert_receive {:model_request, second, %{"messages" => messages}}, 2_000
+    assert %{"role" => "tool", "tool_call_id" => "preview-call"} = List.last(messages)
+    send(second, {:reply, ~s({"accepted": true})})
+
+    assert %{status: 200, body: %{"result" => result}} = Task.await(preview, 2_000)
+    assert result["jsonOutput"] == %{"accepted" => true}
+    assert result["skills"] == ["notes/formatting"]
+    assert result["toolCalls"] == ["notes/server/format_note"]
+    assert %{body: %{"runs" => []}} = request(server, :get, "/v1/runs")
+    assert File.ls!(directory) == []
+  end
+
+  test "disconnecting an Agent preview closes its MCP session" do
+    model = serve({ModelFixture, self()})
+    mcp = serve({McpFixture, self()})
+    server = serve({RedRed.Router, "test-token"})
+
+    response =
+      request(server, :post, "/v1/agent-preview",
+        json: agent_preview(model, mcp, "legacy-events"),
+        into: :self,
+        compressed: false
+      )
+
+    assert %{status: 200, body: %Req.Response.Async{ref: ref}} = response
+    assert_receive {:legacy_stream, stream, _}, 2_000
+    assert_receive {:model_request, fixture, %{"tools" => [tool]}}, 2_000
+    call = model_tool_call("blocked-preview", tool["function"]["name"], "wait")
+    send(fixture, {:reply_message, %{tool_calls: [call]}})
+    assert_receive {:tool_request, blocked, "legacy-events", _, _, _}, 2_000
+    assert_receive {^ref, {:data, " "}}, 2_000
+
+    Req.cancel_async_response(response)
+    assert_receive {:session_deleted, "legacy-events", ["fixture-session"]}, 3_000
+    send(stream, :close)
+    send(blocked, :finish)
+    refute_receive {:model_request, _, _}, 150
+  end
+
+  @tag :tmp_dir
   test "clients can leave and reconnect to a run before it completes", %{tmp_dir: directory} do
     start_supervised!({Task.Supervisor, name: RedRed.RunTasks})
     start_supervised!({RedRed.Runs, directory})
@@ -952,6 +1029,35 @@ defmodule RedRed.BackgroundRunTest do
              request(server, :post, "/v1/runs", json: payload)
 
     {server, id}
+  end
+
+  defp agent_preview(model, mcp, endpoint) do
+    %{
+      input: "Format the agenda",
+      locale: "zh-CN",
+      config: %{
+        modelId: "preview-fixture",
+        baseUrl: model,
+        apiKey: "",
+        knowledgeIds: ["doc"],
+        knowledgeReferences: [%{name: "Project notes", content: "Sample agenda"}],
+        outputSchema: %{type: "object", required: ["accepted"]},
+        pluginIds: ["notes"]
+      },
+      mcpPlugins: %{
+        "notes" => %{
+          skills: [
+            %{name: "formatting", description: "Format notes", instructions: "Use bullets."}
+          ],
+          connections: [%{name: "server", url: mcp <> "/mcp/" <> endpoint, headers: %{}}]
+        }
+      },
+      pluginSkills: %{
+        "unused" => [
+          %{name: "unused", description: "Unused", instructions: "Unselected instructions"}
+        ]
+      }
+    }
   end
 
   defp model_tool_call(id, name, text) do

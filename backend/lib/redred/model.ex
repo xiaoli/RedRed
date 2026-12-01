@@ -1,8 +1,10 @@
 defmodule RedRed.Model do
-  alias RedRed.Tools
+  alias RedRed.{Plugins, Tools}
 
   @tool_rounds 8
   @tool_limit 32
+  @max_reference_bytes 16 * 1024
+  @max_agent_knowledge_bytes 32 * 1024
   @default_url "https://api.openai.com/v1"
   @connection_message %{"role" => "user", "content" => "Reply with the single word OK."}
   @http_errors %{
@@ -19,6 +21,38 @@ defmodule RedRed.Model do
          {:ok, _} <- reply_text([message["content"], message["refusal"]]) do
       :ok
     end
+  end
+
+  def valid_agent_config?(config, plugins, preparation_error) do
+    (is_nil(config["outputSchema"]) or is_map(config["outputSchema"])) and
+      Plugins.valid_selection?(config["pluginIds"], plugins, preparation_error) and
+      valid_knowledge?(config["knowledgeIds"], config["knowledgeReferences"], preparation_error)
+  end
+
+  defp valid_knowledge?(ids, references, _) when ids in [nil, []],
+    do: references in [nil, []]
+
+  defp valid_knowledge?(ids, references, error) when is_list(ids) and is_binary(error),
+    do: Enum.all?(ids, &is_binary/1) and references in [nil, []]
+
+  defp valid_knowledge?(ids, references, nil) when is_list(ids) and is_list(references) do
+    Enum.all?(ids, &is_binary/1) and length(Enum.uniq(ids)) == length(references) and
+      valid_references?(references)
+  end
+
+  defp valid_knowledge?(_, _, _), do: false
+
+  defp valid_references?(references) do
+    Enum.reduce_while(references, 0, fn
+      %{"name" => name, "content" => content} = reference, bytes
+      when map_size(reference) == 2 and is_binary(name) and is_binary(content) and
+             byte_size(content) <= @max_reference_bytes and
+             bytes + byte_size(content) <= @max_agent_knowledge_bytes ->
+        {:cont, bytes + byte_size(content)}
+
+      _, _ ->
+        {:halt, :error}
+    end) != :error
   end
 
   def run_agent(config, input, {skills, connections}, locale) do

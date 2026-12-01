@@ -1,6 +1,10 @@
 defmodule RedRed.Router do
   use Plug.Router, copy_opts_to_assign: :redred_endpoint_token
 
+  alias RedRed.{Model, Plugins}
+
+  @preview_heartbeat_ms 1_000
+
   plug(:authenticate)
 
   plug(Plug.Parsers,
@@ -35,10 +39,14 @@ defmodule RedRed.Router do
   defp unauthorized(conn), do: conn |> reply(401, %{error: "unauthorized"}) |> halt()
 
   post "/v1/model-connection" do
-    case RedRed.Model.test_connection(conn.body_params) do
+    case Model.test_connection(conn.body_params) do
       :ok -> reply(conn, 200, %{})
       {:error, reason} -> reply(conn, 422, reason)
     end
+  end
+
+  post "/v1/agent-preview" do
+    preview_agent(conn, conn.body_params)
   end
 
   post "/v1/runs" do
@@ -83,6 +91,55 @@ defmodule RedRed.Router do
     respond(conn, {:error, :not_found})
   end
 
+  defp preview_agent(conn, %{"config" => config, "input" => input, "locale" => locale} = payload)
+       when is_map(config) and is_binary(input) and locale in ["en", "zh-CN"] do
+    with {:ok, plugins} <- Plugins.prepare(payload),
+         true <- Model.valid_agent_config?(config, plugins, nil) do
+      selected = Plugins.for_agent(config, plugins)
+      conn = conn |> json_headers() |> send_chunked(200)
+      task = Task.async(fn -> Model.run_agent(config, input, selected, locale) end)
+
+      try do
+        await_preview(conn, task, locale)
+      after
+        Task.shutdown(task, :brutal_kill)
+      end
+    else
+      _ -> invalid_preview(conn)
+    end
+  end
+
+  defp preview_agent(conn, _payload), do: invalid_preview(conn)
+
+  defp invalid_preview(conn), do: reply(conn, 422, %{error: "invalidAgentPreview"})
+
+  defp await_preview(conn, task, locale) do
+    case Task.yield(task, @preview_heartbeat_ms) do
+      {:ok, {:ok, result}} -> preview_result(conn, %{result: result})
+      {:ok, {:error, reason}} -> preview_result(conn, %{error: reason})
+      {:exit, _} -> preview_result(conn, %{error: preview_failed(locale)})
+      nil -> keep_preview_open(conn, task, locale)
+    end
+  end
+
+  defp keep_preview_open(conn, task, locale) do
+    # JSON permits leading whitespace. A closed client stops the preview task.
+    case chunk(conn, " ") do
+      {:ok, conn} -> await_preview(conn, task, locale)
+      {:error, _} -> conn
+    end
+  end
+
+  defp preview_result(conn, result) do
+    case chunk(conn, JSON.encode!(result)) do
+      {:ok, conn} -> conn
+      {:error, _} -> conn
+    end
+  end
+
+  defp preview_failed("zh-CN"), do: "Agent 试跑意外停止。"
+  defp preview_failed("en"), do: "The Agent preview stopped unexpectedly."
+
   defp start_run(conn, trigger \\ %{"type" => "manual"}) do
     case RedRed.Workflow.prepare(conn.body_params, trigger) do
       {:ok, snapshot, plan, locale} ->
@@ -108,8 +165,13 @@ defmodule RedRed.Router do
 
   defp reply(conn, status, body) do
     conn
+    |> json_headers()
+    |> send_resp(status, JSON.encode!(body))
+  end
+
+  defp json_headers(conn) do
+    conn
     |> put_resp_content_type("application/json")
     |> put_resp_header("cache-control", "no-store")
-    |> send_resp(status, JSON.encode!(body))
   end
 end

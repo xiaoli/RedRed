@@ -28,7 +28,10 @@ defmodule RedRed.Plugins do
 
   def valid_selection?(_, _, _), do: false
 
-  def for_node(%{"type" => "agent", "data" => config}, plugins) do
+  def for_node(%{"type" => "agent", "data" => config}, plugins), do: for_agent(config, plugins)
+  def for_node(_node, _plugins), do: {[], []}
+
+  def for_agent(config, plugins) do
     selected = Enum.map(Enum.uniq(config["pluginIds"] || []), &{&1, Map.fetch!(plugins, &1)})
 
     skills =
@@ -43,8 +46,6 @@ defmodule RedRed.Plugins do
 
     {skills, connections}
   end
-
-  def for_node(_node, _plugins), do: {[], []}
 
   defp valid_mcp_plugin?(
          {id, %{"skills" => skills, "connections" => [_ | _] = connections}},
