@@ -42,40 +42,45 @@ impl WorkflowRequest {
         }
     }
 
-    pub(crate) fn elixir_request(&self, directory: &Path, locale: Locale) -> Option<Value> {
-        let installed = resolve_plugins(self, &directory.join("plugins"), locale);
-        if installed
-            .as_ref()
-            .is_ok_and(|plugins| plugins.iter().any(|plugin| !plugin.connections.is_empty()))
-        {
-            return None;
-        }
-
+    pub(crate) fn elixir_request(&self, directory: &Path, locale: Locale) -> Value {
         let mut request = json!(self);
-        let result = installed.and_then(|plugins| {
-            let catalog = self.read_knowledge(directory, locale)?;
-            let references = prepare_knowledge(self, &catalog, locale)?;
-            let nodes = request["nodes"]
-                .as_array_mut()
-                .expect("serialized workflow nodes");
-            for (node, references) in nodes.iter_mut().zip(references) {
-                if !references.is_empty() {
-                    node["data"]["knowledgeReferences"] = json!(references);
+        let result =
+            resolve_plugins(self, &directory.join("plugins"), locale).and_then(|plugins| {
+                let catalog = self.read_knowledge(directory, locale)?;
+                let references = prepare_knowledge(self, &catalog, locale)?;
+                let nodes = request["nodes"]
+                    .as_array_mut()
+                    .expect("serialized workflow nodes");
+                for (node, references) in nodes.iter_mut().zip(references) {
+                    if !references.is_empty() {
+                        node["data"]["knowledgeReferences"] = json!(references);
+                    }
                 }
-            }
-            if !plugins.is_empty() {
-                let skills = plugins
-                    .into_iter()
-                    .map(|plugin| (plugin.name, plugin.skills))
-                    .collect::<HashMap<_, _>>();
-                request["pluginSkills"] = json!(skills);
-            }
-            Ok(())
-        });
+                // Older backends reject selections for which they have no skill entry.
+                let mut skills = serde_json::Map::new();
+                let mut mcp_plugins = serde_json::Map::new();
+                for plugin in plugins {
+                    if plugin.connections.is_empty() {
+                        skills.insert(plugin.name, json!(plugin.skills));
+                    } else {
+                        mcp_plugins.insert(
+                            plugin.name,
+                            json!({ "skills": plugin.skills, "connections": plugin.connections }),
+                        );
+                    }
+                }
+                if !skills.is_empty() {
+                    request["pluginSkills"] = json!(skills);
+                }
+                if !mcp_plugins.is_empty() {
+                    request["mcpPlugins"] = json!(mcp_plugins);
+                }
+                Ok(())
+            });
         if let Err(error) = result {
             request["preparationError"] = json!(error);
         }
-        Some(request)
+        request
     }
 }
 

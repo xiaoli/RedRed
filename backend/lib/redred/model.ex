@@ -1,4 +1,8 @@
 defmodule RedRed.Model do
+  alias RedRed.Tools
+
+  @tool_rounds 8
+  @tool_limit 32
   @default_url "https://api.openai.com/v1"
   @connection_message %{"role" => "user", "content" => "Reply with the single word OK."}
   @http_errors %{
@@ -10,24 +14,91 @@ defmodule RedRed.Model do
   }
 
   def test_connection(config) do
-    with {:ok, message} <- complete(config, [@connection_message], 30_000),
+    with {:ok, connection} <- connection(config),
+         {:ok, message} <- complete(connection, [@connection_message], 30_000),
          {:ok, _} <- reply_text([message["content"], message["refusal"]]) do
       :ok
     end
   end
 
-  def run_agent(config, input, skills, locale) do
+  def run_agent(config, input, {skills, connections}, locale) do
     schema = config["outputSchema"]
 
     with {:ok, validator} <- build_validator(schema),
-         {:ok, message} <-
-           complete(config, messages(config, input, skills, schema, locale), 90_000),
-         {:ok, result} <- agent_result(message, validator) do
-      {:ok, Map.put(result, "skills", Enum.map(skills, &elem(&1, 0)))}
+         {:ok, connection} <- connection(config) do
+      messages = messages(config, input, skills, schema, locale)
+
+      Tools.with_discovered(connections, locale, fn tools ->
+        connection =
+          case Tools.definitions(tools) do
+            [] -> connection
+            definitions -> put_in(connection.body["tools"], definitions)
+          end
+
+        state = %{ids: MapSet.new(), rounds: 0, calls: []}
+
+        with {:ok, result} <- run_turn(connection, messages, tools, validator, state, locale) do
+          {:ok, Map.put(result, "skills", Enum.map(skills, &elem(&1, 0)))}
+        end
+      end)
     end
     |> case do
       {:ok, result} -> {:ok, result}
+      {:error, reason} when is_binary(reason) -> {:error, reason}
       {:error, reason} -> {:error, explain(reason, locale)}
+    end
+  end
+
+  defp run_turn(connection, messages, tools, validator, state, locale) do
+    with {:ok, message} <- complete(connection, messages, 90_000) do
+      case message["tool_calls"] do
+        empty when empty in [nil, []] ->
+          agent_result(message, validator, Enum.reverse(state.calls))
+
+        calls when is_list(calls) ->
+          with :ok <- check_call_batch(calls, state),
+               {:ok, prepared, ids} <- Tools.prepare_batch(calls, tools, state.ids, locale),
+               {:ok, results} <- Tools.call_batch(prepared, locale) do
+            assistant = %{
+              "role" => "assistant",
+              "content" => message["content"],
+              "tool_calls" => calls
+            }
+
+            {tool_messages, labels} = Enum.unzip(results)
+
+            state = %{
+              ids: ids,
+              rounds: state.rounds + 1,
+              calls: Enum.reverse(labels, state.calls)
+            }
+
+            run_turn(
+              connection,
+              messages ++ [assistant | tool_messages],
+              tools,
+              validator,
+              state,
+              locale
+            )
+          end
+
+        _ ->
+          {:error, %{kind: "invalidResponse"}}
+      end
+    end
+  end
+
+  defp check_call_batch(calls, state) do
+    cond do
+      state.rounds >= @tool_rounds or MapSet.size(state.ids) + length(calls) > @tool_limit ->
+        {:error, %{kind: "toolLimit"}}
+
+      not Enum.all?(calls, &is_map/1) ->
+        {:error, %{kind: "invalidResponse"}}
+
+      true ->
+        :ok
     end
   end
 
@@ -86,14 +157,14 @@ defmodule RedRed.Model do
     if system == "", do: [user], else: [%{"role" => "system", "content" => system}, user]
   end
 
-  defp agent_result(%{"refusal" => refusal}, validator)
+  defp agent_result(%{"refusal" => refusal}, validator, _calls)
        when not is_nil(refusal) and not is_nil(validator),
        do: {:error, %{kind: "jsonRefusal"}}
 
-  defp agent_result(message, validator) do
+  defp agent_result(message, validator, calls) do
     with {:ok, output} <- reply_text([message["content"]]),
          {:ok, extra} <- structured_output(output, validator) do
-      {:ok, Map.merge(%{"output" => output, "toolCalls" => []}, extra)}
+      {:ok, Map.merge(%{"output" => output, "toolCalls" => calls}, extra)}
     end
   end
 
@@ -120,12 +191,12 @@ defmodule RedRed.Model do
     end
   end
 
-  defp complete(config, messages, timeout) do
+  defp connection(config) do
     with {:ok, model} <- model_id(config["modelId"]),
          {:ok, url} <- endpoint(config["baseUrl"]),
          {:ok, headers} <- headers(config["apiKey"]) do
       body =
-        %{"model" => model, "messages" => messages}
+        %{"model" => model}
         |> Map.merge(Map.take(config, ["temperature"]))
         |> then(fn body ->
           case config["reasoningEffort"] do
@@ -134,18 +205,22 @@ defmodule RedRed.Model do
           end
         end)
 
-      Req.post(url,
-        json: body,
-        headers: headers,
-        compressed: false,
-        raw: true,
-        retry: false,
-        redirect: false,
-        receive_timeout: timeout,
-        connect_options: [timeout: 10_000]
-      )
-      |> response()
+      {:ok, %{url: url, headers: headers, body: body}}
     end
+  end
+
+  defp complete(connection, messages, timeout) do
+    Req.post(connection.url,
+      json: Map.put(connection.body, "messages", messages),
+      headers: connection.headers,
+      compressed: false,
+      raw: true,
+      retry: false,
+      redirect: false,
+      receive_timeout: timeout,
+      connect_options: [timeout: 10_000]
+    )
+    |> response()
   end
 
   defp model_id(id) when is_binary(id) do
@@ -257,6 +332,12 @@ defmodule RedRed.Model do
 
         "schemaMismatch" ->
           {"The model output did not match the JSON Schema.", "模型输出不符合 JSON Schema。"}
+
+        "toolLimit" ->
+          {"The Agent reached its tool call limit.", "Agent 已达到工具调用上限。"}
+
+        "invalidResponse" ->
+          {"The model returned an invalid response.", "模型返回了无效响应。"}
 
         _ ->
           {"The model request failed. Check the provider settings.", "模型请求失败，请检查提供商配置。"}

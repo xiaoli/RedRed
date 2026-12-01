@@ -225,14 +225,9 @@ async fn start_elixir_run(
     if !elixir_backend::is_run_id(&run.id) {
         return Err(locale.text("The run ID is invalid.", "运行 ID 无效").into());
     }
-    let guard =
-        if run.workflow_id.starts_with("project:") {
-            Some(active.try_start(&run.id).ok_or_else(|| {
-                locale.text("A workflow is already running.", "已有工作流正在运行")
-            })?)
-        } else {
-            None
-        };
+    let guard = active
+        .try_start(&run.id)
+        .ok_or_else(|| locale.text("A workflow is already running.", "已有工作流正在运行"))?;
     let result = match backend.required().await {
         Ok(backend) => {
             let result = backend
@@ -244,12 +239,12 @@ async fn start_elixir_run(
                     workflow::RunTrigger::Manual,
                 )
                 .await;
-            // A lost response can leave the project running in Elixir.
-            if let Some(guard) = guard.filter(|_| match &result {
+            // A lost response can leave the workflow running in Elixir.
+            if match &result {
                 Ok(run) => run.summary.status == workflow::RunStatus::Running,
                 Err(Error::RequestFailed) => true,
                 _ => false,
-            }) {
+            } {
                 tokio::spawn(async move {
                     watch_elixir_run(&backend, &guard).await;
                 });

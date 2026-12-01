@@ -298,7 +298,7 @@ export const en = {
     about: 'About',
     thirdParty: 'Third-party acknowledgments',
     reactFlowCredit: 'The workflow canvas uses React Flow by the xyflow team.',
-    thirdPartyLicense: 'React Flow license (MIT)',
+    thirdPartyLicense: 'Third-party licenses',
   },
   plugins: {
     installHint: 'Select a folder containing plugin.json, then enable the plugin in an Agent’s properties.',

@@ -37,7 +37,7 @@ mix run --no-halt
 
 开发时可为后台单独设置 `REDRED_BACKEND_DIR`，两个终端应使用相同的值。服务默认监听本机的 17543 端口，若端口被占用，可在启动后台时指定 `REDRED_BACKEND_PORT`。
 
-在 `backend` 目录运行 `mix test`。测试使用本机模拟模型，无需 API 密钥，可验证会议流程的分支、JSON 校验、任务重连、取消和技能加载。
+在 `backend` 目录运行 `mix test`。测试使用本机模拟的模型和 MCP 服务，验证分支、JSON 校验、插件技能、工具发现、参数校验、流式响应及取消。模拟服务允许匿名访问，API 密钥留空即可。
 
 已构建 Elixir release 时，也可以在 `backend` 目录运行 `RELEASE_DISTRIBUTION=none _build/prod/rel/redred/bin/redred start`。该构建自带 Erlang 运行时。开发者可用 `MIX_ENV=prod mix release` 生成这份构建。
 
@@ -96,7 +96,7 @@ mix run --no-halt
 2. 在项目面板设置「就绪任务顺序」。选择「按优先级」后，从工作流属性面板设置各自的优先级。同级任务仍按就绪顺序排队。每次运行最多并行执行四个就绪节点。
 3. 选中项目并点击「运行项目」。运行面板显示需要手动填写的输入，已连接的输入接收上游产出。也可以选中任意工作流并单独运行它。
 
-手动项目优先由 Elixir 执行，支持 Agent 使用已授权的知识资料和已启用的技能。macOS 安装包内的 Elixir 后台也负责计算每日触发、保存待运行任务和执行定时项目。使用带 MCP 连接插件的项目和源码开发版的每日计划由桌面执行器运行。
+手动运行工作流和项目优先使用 Elixir，支持知识资料、技能和 MCP 工具。macOS 安装包的每日计划也走同一套执行流程。源码开发版的每日计划和单节点「试跑 Agent」仍使用桌面执行器。 [插件运行方式](docs/AGENT_PLUGINS_DESIGN.md#agent-运行)
 
 ## 项目知识库
 

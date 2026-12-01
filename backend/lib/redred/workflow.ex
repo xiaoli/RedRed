@@ -1,5 +1,5 @@
 defmodule RedRed.Workflow do
-  alias RedRed.{Model, Runs}
+  alias RedRed.{Model, Plugins, Runs}
   alias RedRed.Workflow.Graph
 
   @max_parallel_nodes 4
@@ -21,10 +21,9 @@ defmodule RedRed.Workflow do
     with true <- valid_id?(id),
          error when is_nil(error) or is_binary(error) <-
            Map.get(request, "preparationError", request["knowledgeError"]),
-         plugin_skills = Map.get(request, "pluginSkills", %{}),
-         true <- valid_plugin_skills?(plugin_skills),
+         {:ok, plugins} <- Plugins.prepare(request),
          true <- nodes != [] and Enum.all?(nodes, &valid_node?/1),
-         true <- Enum.all?(nodes, &valid_agent_resources?(&1, plugin_skills, error)),
+         true <- Enum.all?(nodes, &valid_agent_resources?(&1, plugins, error)),
          handoffs when is_nil(handoffs) or is_list(handoffs) <- request["handoffs"],
          priorities when is_nil(priorities) or is_map(priorities) <- request["priorities"],
          priorities = priorities || %{},
@@ -47,7 +46,7 @@ defmodule RedRed.Workflow do
         Map.merge(graph, %{
           inputs: inputs,
           priorities: priorities,
-          plugin_skills: plugin_skills,
+          plugins: plugins,
           preparation_error: error
         })
 
@@ -120,37 +119,12 @@ defmodule RedRed.Workflow do
 
   defp valid_data?(_, _), do: false
 
-  defp valid_agent_resources?(%{"type" => "agent", "data" => data}, plugin_skills, error) do
-    valid_plugin_selection?(data["pluginIds"], plugin_skills, error) and
+  defp valid_agent_resources?(%{"type" => "agent", "data" => data}, plugins, error) do
+    Plugins.valid_selection?(data["pluginIds"], plugins, error) and
       valid_knowledge?(data["knowledgeIds"], data["knowledgeReferences"], error)
   end
 
-  defp valid_agent_resources?(_node, _plugin_skills, _error), do: true
-
-  defp valid_plugin_skills?(plugins) when is_map(plugins) do
-    Enum.all?(plugins, fn {_id, skills} ->
-      is_list(skills) and Enum.all?(skills, &valid_skill?/1)
-    end)
-  end
-
-  defp valid_plugin_skills?(_), do: false
-
-  defp valid_skill?(%{
-         "name" => name,
-         "description" => description,
-         "instructions" => instructions
-       }),
-       do: is_binary(name) and name != "" and is_binary(description) and is_binary(instructions)
-
-  defp valid_skill?(_), do: false
-
-  defp valid_plugin_selection?(nil, _plugins, _error), do: true
-
-  defp valid_plugin_selection?(ids, plugins, error) when is_list(ids) do
-    Enum.all?(ids, fn id -> is_binary(id) and (is_binary(error) or Map.has_key?(plugins, id)) end)
-  end
-
-  defp valid_plugin_selection?(_, _, _), do: false
+  defp valid_agent_resources?(_node, _plugins, _error), do: true
 
   defp valid_knowledge?(ids, references, _) when ids in [nil, []],
     do: references in [nil, []]
@@ -247,10 +221,10 @@ defmodule RedRed.Workflow do
     else
       node = Map.fetch!(graph.nodes, node_id)
       input = node_input(graph, node, sources)
-      skills = agent_skills(node, graph.plugin_skills)
+      plugins = Plugins.for_node(node, graph.plugins)
       persist(id, &start_node(&1, node_id))
       # Linked tasks stop with the workflow coordinator when the run is cancelled.
-      task = Task.async(fn -> run_node(node, input, skills, locale) end)
+      task = Task.async(fn -> run_node(node, input, plugins, locale) end)
       %{state | running: Map.put(state.running, task.ref, {node_id, task})}
     end
   end
@@ -309,16 +283,8 @@ defmodule RedRed.Workflow do
     |> text_result()
   end
 
-  defp agent_skills(%{"type" => "agent", "data" => config}, plugin_skills) do
-    for plugin_id <- Enum.uniq(config["pluginIds"] || []),
-        skill <- Map.fetch!(plugin_skills, plugin_id),
-        do: {plugin_id <> "/" <> skill["name"], skill}
-  end
-
-  defp agent_skills(_node, _plugin_skills), do: []
-
-  defp run_node(%{"type" => "agent", "data" => config}, input, skills, locale) do
-    with {:ok, result} <- Model.run_agent(config, input["output"], skills, locale) do
+  defp run_node(%{"type" => "agent", "data" => config}, input, plugins, locale) do
+    with {:ok, result} <- Model.run_agent(config, input["output"], plugins, locale) do
       {:ok, result, nil}
     end
   end

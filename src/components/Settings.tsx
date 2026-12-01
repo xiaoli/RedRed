@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { lazy, Suspense, useRef, useState } from 'react';
 import { AlertCircle, CheckCircle2, LoaderCircle, Play, Plus, Save, Settings as SettingsIcon, Trash2, X } from 'lucide-react';
 import { asError, errorText, useMessages } from '../lib/i18n';
 import { testModelConnection } from '../lib/api';
@@ -6,8 +6,14 @@ import { createId } from '../lib/workflowFile';
 import { useSystemStore } from '../stores/useSystemStore';
 import { LanguageSelect } from './LanguageSelect';
 import { PluginSettings } from './PluginSettings';
-import thirdPartyNotices from '../../THIRD_PARTY_NOTICES.txt?raw';
 import type { PluginSummary, ProviderConfig } from '../types';
+
+const ThirdPartyNotices = lazy(async () => {
+  const { default: notices } = await import('../../THIRD_PARTY_NOTICES.txt?raw');
+  return {
+    default: () => <pre className="mt-3 whitespace-pre-wrap break-words text-xs">{notices}</pre>,
+  };
+});
 
 interface SettingsProps {
   isOpen: boolean;
@@ -177,7 +183,9 @@ export function Settings({ isOpen, onClose, canTryExample, onTryExample, plugins
             <p className="mt-2 text-sm text-gray-600">{text.reactFlowCredit}</p>
             <details className="mt-4 rounded-lg border border-gray-200 p-3 text-sm text-gray-700">
               <summary className="cursor-pointer font-medium">{text.thirdPartyLicense}</summary>
-              <pre className="mt-3 whitespace-pre-wrap break-words text-xs">{thirdPartyNotices}</pre>
+              <Suspense fallback={null}>
+                <ThirdPartyNotices />
+              </Suspense>
             </details>
           </section>
         )}

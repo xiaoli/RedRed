@@ -302,7 +302,7 @@ export const zhCN: typeof en = {
     about: '关于',
     thirdParty: '第三方致谢',
     reactFlowCredit: '工作流画布使用 xyflow 团队开发的 React Flow。',
-    thirdPartyLicense: 'React Flow 许可证（MIT）',
+    thirdPartyLicense: '第三方许可证',
   },
   plugins: {
     installHint: '选择含 plugin.json 的目录安装，再到 Agent 属性中启用。',

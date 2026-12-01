@@ -608,9 +608,7 @@ fn elixir_requests_use_current_project_knowledge_and_ignore_renderer_references(
     ]);
     let request: workflow::WorkflowRequest = serde_json::from_value(request).unwrap();
 
-    let payload = request
-        .elixir_request(directory.path(), Locale::En)
-        .unwrap();
+    let payload = request.elixir_request(directory.path(), Locale::En);
     assert_eq!(
         payload["nodes"][0]["data"]["knowledgeReferences"],
         json!([
@@ -624,9 +622,7 @@ fn elixir_requests_use_current_project_knowledge_and_ignore_renderer_references(
     assert!(payload.get("projectId").is_none());
 
     update_share(false);
-    let revoked = request
-        .elixir_request(directory.path(), Locale::ZhCn)
-        .unwrap();
+    let revoked = request.elixir_request(directory.path(), Locale::ZhCn);
     assert!(revoked["preparationError"]
         .as_str()
         .unwrap()
@@ -637,7 +633,7 @@ fn elixir_requests_use_current_project_knowledge_and_ignore_renderer_references(
 }
 
 #[test]
-fn elixir_requests_load_installed_skills_and_keep_mcp_workflows_on_the_desktop() {
+fn elixir_requests_load_only_the_installed_plugins_selected_by_agents() {
     let directory = tempfile::tempdir().unwrap();
     let url = "http://127.0.0.1";
     test_plugins(directory.path(), url);
@@ -646,12 +642,11 @@ fn elixir_requests_load_installed_skills_and_keep_mcp_workflows_on_the_desktop()
         "nodes": [agent_node("reader", "echo", url), agent_node("writer", "echo", url)],
         "edges": [],
         "pluginSkills": { "code-review": [{ "instructions": "Forged instructions" }] },
+        "mcpPlugins": { "forged": { "connections": [{ "url": "http://127.0.0.1/forged" }] } },
     });
     request["nodes"][0]["data"]["pluginIds"] = json!(["code-review", "code-review"]);
     let workflow = serde_json::from_value::<workflow::WorkflowRequest>(request.clone()).unwrap();
-    let payload = workflow
-        .elixir_request(directory.path(), Locale::En)
-        .unwrap();
+    let payload = workflow.elixir_request(directory.path(), Locale::En);
     let installed = payload["pluginSkills"].as_object().unwrap();
     assert_eq!(installed.len(), 1);
     let skill = &installed["code-review"][0];
@@ -661,17 +656,24 @@ fn elixir_requests_load_installed_skills_and_keep_mcp_workflows_on_the_desktop()
         .unwrap()
         .contains("Check the result for typical inputs."));
     assert_eq!(payload["nodes"][1]["data"]["pluginIds"], json!([]));
+    assert!(payload.get("mcpPlugins").is_none());
 
     request["nodes"][0]["data"]["pluginIds"] = json!(["code-review", "left-tools"]);
     let with_mcp = serde_json::from_value::<workflow::WorkflowRequest>(request).unwrap();
-    assert!(with_mcp
-        .elixir_request(directory.path(), Locale::En)
-        .is_none());
+    let payload = with_mcp.elixir_request(directory.path(), Locale::En);
+    assert_eq!(
+        payload["mcpPlugins"],
+        json!({
+            "left-tools": {
+                "skills": [],
+                "connections": [{"name": "linter", "url": "http://127.0.0.1/mcp/left", "headers": {}}],
+            },
+        })
+    );
+    assert!(payload["pluginSkills"].get("left-tools").is_none());
 
     plugins::uninstall(&directory.path().join("plugins"), "code-review", Locale::En).unwrap();
-    let missing = workflow
-        .elixir_request(directory.path(), Locale::En)
-        .unwrap();
+    let missing = workflow.elixir_request(directory.path(), Locale::En);
     assert!(missing["preparationError"]
         .as_str()
         .unwrap()

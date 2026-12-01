@@ -18,6 +18,9 @@ defmodule RedRed.BackgroundRunTest do
 
         {:reply, text} ->
           completion(conn, text)
+
+        {:reply_message, message} ->
+          send_resp(conn, 200, JSON.encode!(%{choices: [%{message: message}]}))
       after
         5_000 -> send_resp(conn, 503, "")
       end
@@ -26,6 +29,156 @@ defmodule RedRed.BackgroundRunTest do
     defp completion(conn, text) do
       send_resp(conn, 200, JSON.encode!(%{choices: [%{message: %{content: text}}]}))
     end
+  end
+
+  defmodule McpFixture do
+    import Plug.Conn
+
+    @legacy_servers ["legacy", "legacy-events"]
+    @schema %{
+      "type" => "object",
+      "properties" => %{"text" => %{"type" => "string"}},
+      "required" => ["text"]
+    }
+
+    def init(owner), do: owner
+
+    def call(%{method: "POST", path_info: ["mcp", server]} = conn, owner) do
+      {:ok, body, conn} = read_body(conn)
+      request = JSON.decode!(body)
+      headers = Map.new(conn.req_headers)
+      conn = put_resp_content_type(conn, "application/json")
+      id = request["id"]
+
+      case {server, request["method"]} do
+        {"unavailable", _} ->
+          conn
+          |> put_resp_header("www-authenticate", "Bearer realm=\"fixture\"")
+          |> send_resp(401, "")
+
+        {server, "server/discover"} when server in @legacy_servers ->
+          send_resp(conn, 200, failure(id, -32601))
+
+        {_, "server/discover"} ->
+          reply(conn, id, %{
+            resultType: "complete",
+            supportedVersions: ["2026-07-28"],
+            capabilities: %{tools: %{}},
+            ttlMs: 0,
+            cacheScope: "private"
+          })
+
+        {server, "initialize"} when server in @legacy_servers ->
+          conn
+          |> put_resp_header("mcp-session-id", "fixture-session")
+          |> reply(id, %{
+            protocolVersion: "2025-11-25",
+            capabilities: %{tools: %{}},
+            serverInfo: %{name: "Local legacy fixture", version: "1.0"}
+          })
+
+        {server, method}
+        when server in @legacy_servers and
+               method in ["notifications/initialized", "notifications/cancelled"] ->
+          send_resp(conn, 202, "")
+
+        {"modern", "tools/list"} ->
+          page = %{resultType: "complete", ttlMs: 0, cacheScope: "private"}
+
+          case get_in(request, ["params", "cursor"]) do
+            nil ->
+              reply(conn, id, Map.merge(page, %{tools: [], nextCursor: "fixture-next"}))
+
+            "fixture-next" ->
+              reply(conn, id, Map.put(page, :tools, [tool()]))
+          end
+
+        {server, "tools/list"} when server in @legacy_servers ->
+          reply(conn, id, %{tools: [tool()]})
+
+        {_, "tools/call"} ->
+          send(
+            owner,
+            {:tool_request, self(), server, request["params"], headers, conn.query_string}
+          )
+
+          case get_in(request, ["params", "arguments", "text"]) do
+            "wait" ->
+              receive do
+                :finish -> reply(conn, id, %{content: []})
+              after
+                5_000 -> send_resp(conn, 503, "")
+              end
+
+            "no retry" ->
+              conn
+              |> put_resp_content_type("text/event-stream")
+              |> send_resp(200, ": stream ended before the response\n\n")
+
+            "resume" when server == "legacy-events" ->
+              send(owner, {:tool_response_id, id})
+
+              conn
+              |> put_resp_content_type("text/event-stream")
+              |> send_resp(200, "id: fixture-event\nretry: 10\n\n")
+
+            _ when server == "modern" ->
+              body =
+                response(id, %{
+                  resultType: "complete",
+                  content: [%{type: "text", text: "Modern result"}]
+                })
+
+              conn
+              |> put_resp_content_type("text/event-stream")
+              |> send_resp(200, "event: message\r\ndata: " <> body <> "\r\n\r\n")
+
+            _ ->
+              event(conn, id, "Legacy result")
+          end
+      end
+    end
+
+    def call(%{method: "GET", path_info: ["mcp", "legacy-events"]} = conn, owner) do
+      conn = conn |> put_resp_content_type("text/event-stream") |> send_chunked(200)
+      {:ok, conn} = chunk(conn, ": ready\n\n")
+      send(owner, {:legacy_stream, self(), Map.new(conn.req_headers)})
+
+      receive do
+        {:result, id} ->
+          body = response(id, %{content: [%{type: "text", text: "Resumed result"}]})
+          {:ok, conn} = chunk(conn, "event: message\ndata: " <> body <> "\n\n")
+          conn
+
+        :close ->
+          conn
+      after
+        5_000 -> conn
+      end
+    end
+
+    def call(%{method: "DELETE", path_info: ["mcp", server]} = conn, owner)
+        when server in @legacy_servers do
+      send(owner, {:session_deleted, server, get_req_header(conn, "mcp-session-id")})
+      send_resp(conn, 204, "")
+    end
+
+    def call(conn, _), do: send_resp(conn, 405, "")
+
+    defp tool, do: %{name: "format_note", description: "Format a note", inputSchema: @schema}
+    defp response(id, value), do: JSON.encode!(%{jsonrpc: "2.0", id: id, result: value})
+    defp reply(conn, id, value), do: send_resp(conn, 200, response(id, value))
+
+    defp event(conn, id, text) do
+      body = response(id, %{content: [%{type: "text", text: text}]})
+
+      conn
+      |> put_resp_content_type("text/event-stream")
+      |> send_resp(200, "event: message\ndata: " <> body <> "\n\n")
+    end
+
+    defp failure(id, code),
+      do: JSON.encode!(%{jsonrpc: "2.0", id: id, error: %{code: code, message: "Fixture error"}})
   end
 
   @tag :tmp_dir
@@ -260,6 +413,19 @@ defmodule RedRed.BackgroundRunTest do
     assert %{status: 422, body: %{"error" => "invalidWorkflow"}} =
              request(server, :post, "/v1/runs", json: %{payload | request: run_request})
 
+    # The desktop executor can preserve paths that the SDK would rewrite.
+    trailing_slash = %{
+      "uninstalled" => %{
+        skills: [],
+        connections: [%{name: "test", url: model <> "/mcp/", headers: %{}}]
+      }
+    }
+
+    assert %{status: 422, body: %{"error" => "invalidWorkflow"}} =
+             request(server, :post, "/v1/runs",
+               json: %{payload | request: Map.put(run_request, :mcpPlugins, trailing_slash)}
+             )
+
     error = "Could not load plugin “uninstalled”."
 
     assert %{status: 202, body: %{"id" => id}} =
@@ -274,6 +440,164 @@ defmodule RedRed.BackgroundRunTest do
     assert run["status"] == "failed"
     assert run["error"] == error
     assert Enum.map(run["nodes"], & &1["status"]) == ["skipped", "skipped"]
+    refute_received {:model_request, _, _}
+  end
+
+  @tag :tmp_dir
+  test "an Elixir workflow routes same-named tools and returns results only to the requesting Agent",
+       %{tmp_dir: directory} do
+    {server, id} = start_mcp_workflow(directory)
+
+    assert_receive {:model_request, reviewer, %{"model" => "reviewer", "tools" => tools}}, 2_000
+    assert [first, second] = Enum.map(tools, & &1["function"])
+    assert first["description"] =~ "notes/legacy/format_note"
+    assert second["description"] =~ "notes/modern/format_note"
+    assert first["name"] != second["name"]
+    refute inspect(tools) =~ "fixture-mcp-key"
+
+    calls = [
+      model_tool_call("legacy-call", first["name"], "meeting agenda"),
+      model_tool_call("modern-call", second["name"], "meeting agenda")
+    ]
+
+    send(reviewer, {:reply_message, %{content: nil, tool_calls: calls}})
+
+    assert_receive {:tool_request, _, "legacy", %{"name" => "format_note", "arguments" => params},
+                    legacy_headers, "tenant=fixture"},
+                   2_000
+
+    assert params == %{"text" => "meeting agenda"}
+    assert legacy_headers["mcp-session-id"] == "fixture-session"
+    assert legacy_headers["mcp-protocol-version"] == "2025-11-25"
+    assert legacy_headers["x-fixture-token"] == "fixture-mcp-key"
+    refute Map.has_key?(legacy_headers, "authorization")
+
+    assert_receive {:tool_request, _, "modern",
+                    %{"name" => "format_note", "arguments" => ^params}, modern_headers, ""},
+                   2_000
+
+    assert modern_headers["mcp-protocol-version"] == "2026-07-28"
+    refute Map.has_key?(modern_headers, "mcp-session-id")
+    refute Map.has_key?(modern_headers, "x-fixture-token")
+
+    assert_receive {:model_request, result, %{"model" => "reviewer", "messages" => messages}},
+                   2_000
+
+    [legacy, modern] = Enum.take(messages, -2)
+    assert legacy["tool_call_id"] == "legacy-call"
+    assert modern["tool_call_id"] == "modern-call"
+    assert hd(JSON.decode!(legacy["content"])["content"])["text"] == "Legacy result"
+    assert hd(JSON.decode!(modern["content"])["content"])["text"] == "Modern result"
+    send(result, {:reply, ~s({"accepted": true})})
+
+    assert_receive {:model_request, writer, %{"model" => "writer"} = plain}, 2_000
+    refute Map.has_key?(plain, "tools")
+    assert plain["messages"] == [%{"role" => "user", "content" => ~s({"accepted": true})}]
+    send(writer, :reply)
+
+    run = terminal_snapshot(server, id)
+    assert run["status"] == "completed", inspect(run["error"])
+
+    assert node(run, "reviewer")["result"]["toolCalls"] == [
+             "notes/legacy/format_note",
+             "notes/modern/format_note"
+           ]
+
+    assert node(run, "reviewer")["result"]["jsonOutput"] == %{"accepted" => true}
+    assert node(run, "writer")["result"]["toolCalls"] == []
+    refute File.read!(Path.join(directory, id <> ".json")) =~ "fixture-mcp-key"
+  end
+
+  @tag :tmp_dir
+  test "a legacy tool response resumes over GET without replaying the tool", %{tmp_dir: directory} do
+    {server, id} = start_mcp_workflow(directory, "legacy-events")
+    assert_receive {:legacy_stream, original, %{"mcp-session-id" => "fixture-session"}}, 2_000
+    assert_receive {:model_request, model, %{"tools" => [legacy, _]}}, 2_000
+    call = model_tool_call("one", legacy["function"]["name"], "resume")
+    send(model, {:reply_message, %{tool_calls: [call]}})
+
+    assert_receive {:tool_request, _, "legacy-events", _, _, _}, 2_000
+    assert_receive {:tool_response_id, response_id}, 2_000
+    assert_receive {:legacy_stream, stream, %{"last-event-id" => "fixture-event"}}, 2_000
+    send(original, :close)
+    send(stream, {:result, response_id})
+
+    assert_receive {:model_request, reviewer, %{"model" => "reviewer", "messages" => messages}},
+                   2_000
+
+    assert hd(JSON.decode!(List.last(messages)["content"])["content"])["text"] == "Resumed result"
+    send(reviewer, {:reply, ~s({"accepted": true})})
+    assert_receive {:model_request, writer, %{"model" => "writer"}}, 2_000
+    send(writer, :reply)
+
+    assert terminal_snapshot(server, id)["status"] == "completed"
+    refute_received {:tool_request, _, _, _, _, _}
+  end
+
+  @tag :tmp_dir
+  test "an MCP connection failure is saved without starting the model", %{tmp_dir: directory} do
+    {server, id} = start_mcp_workflow(directory, "unavailable")
+    run = terminal_snapshot(server, id)
+
+    assert run["status"] == "failed"
+    assert node(run, "reviewer")["status"] == "failed"
+    assert run["error"] == "Could not connect to MCP server “notes/legacy”."
+    refute_received {:model_request, _, _}
+  end
+
+  @tag :tmp_dir
+  test "an invalid call prevents the whole batch from reaching MCP", %{tmp_dir: directory} do
+    {server, id} = start_mcp_workflow(directory)
+    assert_receive {:model_request, model, %{"tools" => [first, second]}}, 2_000
+
+    calls = [
+      model_tool_call("one", first["function"]["name"], "valid"),
+      model_tool_call("two", second["function"]["name"], false)
+    ]
+
+    send(model, {:reply_message, %{tool_calls: calls}})
+
+    run = terminal_snapshot(server, id)
+    assert run["status"] == "failed"
+    assert run["error"] =~ "Invalid arguments for tool “notes/modern/format_note”"
+    refute_received {:tool_request, _, _, _, _, _}
+    refute_received {:model_request, _, _}
+  end
+
+  @tag :tmp_dir
+  test "a failed tool call is sent once", %{tmp_dir: directory} do
+    {server, id} = start_mcp_workflow(directory)
+    assert_receive {:model_request, model, %{"tools" => [_, modern]}}, 2_000
+    call = model_tool_call("one", modern["function"]["name"], "no retry")
+    send(model, {:reply_message, %{tool_calls: [call]}})
+
+    assert_receive {:tool_request, _, "modern", _, _, _}, 2_000
+    run = terminal_snapshot(server, id)
+    assert run["status"] == "failed"
+    assert run["error"] =~ "notes/modern/format_note"
+    refute_receive {:tool_request, _, _, _, _, _}, 300
+  end
+
+  @tag :tmp_dir
+  test "a cancelled run sends no further tool or model requests", %{tmp_dir: directory} do
+    {server, id} = start_mcp_workflow(directory, "legacy-events")
+    assert_receive {:legacy_stream, stream, _}, 2_000
+    assert_receive {:model_request, model, %{"tools" => [first, second]}}, 2_000
+
+    calls = [
+      model_tool_call("one", first["function"]["name"], "wait"),
+      model_tool_call("two", second["function"]["name"], "valid")
+    ]
+
+    send(model, {:reply_message, %{tool_calls: calls}})
+    assert_receive {:tool_request, blocked, "legacy-events", _, _, _}, 2_000
+
+    assert %{body: true} = request(server, :post, "/v1/runs/#{id}/cancel")
+    assert_receive {:session_deleted, "legacy-events", ["fixture-session"]}, 2_000
+    send(stream, :close)
+    send(blocked, :finish)
+    assert terminal_snapshot(server, id)["status"] == "cancelled"
+    refute_receive {:tool_request, _, _, _, _, _}, 300
     refute_received {:model_request, _, _}
   end
 
@@ -579,6 +903,62 @@ defmodule RedRed.BackgroundRunTest do
       id: id,
       type: "agent",
       data: %{label: label, modelId: id, baseUrl: model}
+    }
+  end
+
+  defp start_mcp_workflow(directory, legacy_endpoint \\ "legacy") do
+    start_supervised!({Task.Supervisor, name: RedRed.RunTasks})
+    start_supervised!({RedRed.Runs, directory})
+    model = serve({ModelFixture, self()})
+    mcp = serve({McpFixture, self()})
+    server = serve({RedRed.Router, "test-token"})
+    id = "run-elixir-0000000000000000000000000000000b"
+
+    schema = %{
+      type: "object",
+      properties: %{accepted: %{type: "boolean"}},
+      required: ["accepted"]
+    }
+
+    reviewer = project_agent("reviewer", "Reviewer", model)
+
+    reviewer = %{
+      reviewer
+      | data: Map.merge(reviewer.data, %{pluginIds: ["notes"], outputSchema: schema})
+    }
+
+    request_data = %{
+      nodes: [reviewer, project_agent("writer", "Writer", model)],
+      edges: [%{source: "reviewer", target: "writer"}],
+      inputs: %{"reviewer" => "Prepare a sample agenda."},
+      mcpPlugins: %{
+        "notes" => %{
+          skills: [],
+          connections: [
+            %{
+              name: "legacy",
+              url: mcp <> "/mcp/#{legacy_endpoint}?tenant=fixture",
+              headers: %{"X-Fixture-Token" => "fixture-mcp-key"}
+            },
+            %{name: "modern", url: mcp <> "/mcp/modern", headers: %{}}
+          ]
+        }
+      }
+    }
+
+    payload = %{workflow(model, id) | request: request_data}
+
+    assert %{status: 202, body: %{"id" => ^id}} =
+             request(server, :post, "/v1/runs", json: payload)
+
+    {server, id}
+  end
+
+  defp model_tool_call(id, name, text) do
+    %{
+      id: id,
+      type: "function",
+      function: %{name: name, arguments: JSON.encode!(%{text: text})}
     }
   end
 

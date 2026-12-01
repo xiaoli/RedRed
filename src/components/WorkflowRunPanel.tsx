@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Download, FolderOpen, Play, Square, X } from 'lucide-react';
 import { exportMeetingMinutes, importMeetingNotes } from '../lib/api';
 import { LocalizedError, asError, errorText, useListFormatter, useMessages } from '../lib/i18n';
-import { codeReviewExampleId, meetingExampleId, quickSummaryExampleId } from '../lib/workflowExamples';
+import { meetingExampleId, quickSummaryExampleId } from '../lib/workflowExamples';
 import type { WorkflowRunOptions } from '../lib/workflowLinks';
 import type { useWorkflowRun } from '../hooks/useWorkflowRun';
 import { useSystemStore } from '../stores/useSystemStore';
@@ -50,9 +50,7 @@ export function WorkflowRunPanel({ workflow, execution, onClose, visible, fileBu
   ]));
   const running = run?.status === 'running';
   const meetingExample = !!example && workflow.id === meetingExampleId;
-  const background = projectRun || meetingExample || (example && workflow.id === codeReviewExampleId)
-    ? 'preferred'
-    : example && workflow.id === quickSummaryExampleId ? 'required' : undefined;
+  const background = example && workflow.id === quickSummaryExampleId ? 'required' : 'preferred';
   const completedMinutes = meetingExample && run?.status === 'completed' && run.workflowId === workflow.id
     ? run.nodes.find((node) => node.nodeType === 'output' && node.status === 'completed')?.result?.output
     : undefined;
