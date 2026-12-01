@@ -45,6 +45,13 @@ defmodule RedRed.Router do
     end
   end
 
+  post "/v1/model-catalog" do
+    case Model.list_models(conn.body_params) do
+      {:ok, models} -> reply(conn, 200, models)
+      {:error, reason} -> reply(conn, 422, reason)
+    end
+  end
+
   post "/v1/agent-preview" do
     preview_agent(conn, conn.body_params)
   end

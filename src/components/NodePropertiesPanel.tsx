@@ -5,7 +5,7 @@ import { LocalizedError, asError, errorText, useMessages } from '../lib/i18n';
 import { maxAgentKnowledgeBytes } from '../lib/knowledge';
 import { useSystemStore } from '../stores/useSystemStore';
 import { ReasoningParamsEditor } from './ReasoningParamsEditor';
-import { getModelReasoningType, getDefaultReasoningParams } from '../utils/modelConfig';
+import { availableModelOptions, getModelReasoningType, getDefaultReasoningParams } from '../utils/modelConfig';
 import type { AgentNodeData, KnowledgeDocument, PluginSummary, ReasoningParams } from '../types';
 
 interface NodePropertiesPanelProps {
@@ -38,7 +38,7 @@ export function NodePropertiesPanel({
 }: NodePropertiesPanelProps) {
   const messages = useMessages();
   const { canvas, common, node: text, plugins: pluginText } = messages;
-  const { config } = useSystemStore();
+  const providers = useSystemStore((state) => state.config.providers);
   const [savedData, setSavedData] = useState(nodeData);
   const [formData, setFormData] = useState(nodeData);
   const [outputFormat, setOutputFormat] = useState(nodeData.outputSchema ? 'json' : 'text');
@@ -54,20 +54,11 @@ export function NodePropertiesPanel({
     setSaveError(null);
   }
 
-  // 获取所有可用模型
-  const availableModels = config.providers.flatMap((provider) =>
-    provider.models.map((model) => ({
-      id: `${provider.id}/${model.id}`,
-      name: `${model.name} (${provider.name})`,
-      providerId: provider.id,
-      providerName: provider.name,
-      reasoningType: model.reasoningType || getModelReasoningType(model.id),
-    }))
-  );
-
-  // 当前选中模型的推理类型
+  const availableModels = availableModelOptions(providers);
   const selectedModel = availableModels.find((m) => m.id === formData.modelId);
-  const currentReasoningType = selectedModel?.reasoningType || 'temperature';
+  const currentReasoningType = selectedModel
+    ? selectedModel.model.reasoningType ?? getModelReasoningType(selectedModel.model.id)
+    : 'temperature';
   const reasoning = formData.reasoningParams ??
     (currentReasoningType === 'temperature' && formData.temperature !== undefined
       ? { type: 'temperature' as const, value: formData.temperature }
@@ -93,11 +84,14 @@ export function NodePropertiesPanel({
 
   // 处理模型切换
   const handleModelChange = (modelId: string) => {
-    const model = availableModels.find((m) => m.id === modelId);
+    const model = availableModels.find((m) => m.id === modelId)?.model;
     setFormData({
       ...formData,
       modelId,
-      reasoningParams: model ? getDefaultReasoningParams(model.reasoningType) : undefined,
+      temperature: undefined,
+      reasoningParams: model && model.source !== 'provider'
+        ? getDefaultReasoningParams(model.reasoningType ?? getModelReasoningType(model.id))
+        : undefined,
     });
   };
 
@@ -111,7 +105,10 @@ export function NodePropertiesPanel({
 
   async function save() {
     setSaveError(null);
-    const data = selectedModel ? { ...formData, reasoningParams: reasoning } : { ...formData };
+    const hasReasoningOverride = formData.reasoningParams || formData.temperature !== undefined;
+    const data = selectedModel && (hasReasoningOverride || selectedModel.model.source !== 'provider')
+      ? { ...formData, reasoningParams: reasoning }
+      : { ...formData };
     if (outputFormat === 'text') {
       onSave({ ...data, outputSchema: undefined });
       return;
@@ -214,7 +211,7 @@ export function NodePropertiesPanel({
           <label htmlFor="agent-model" className="block text-sm font-medium text-gray-700 mb-1">
             {text.model}
           </label>
-          {availableModels.length > 0 ? (
+          {(availableModels.length > 0 || formData.modelId) && (
             <select
               id="agent-model"
               value={formData.modelId || ''}
@@ -223,16 +220,17 @@ export function NodePropertiesPanel({
             >
               <option value="">{text.selectModel}</option>
               {formData.modelId && !selectedModel && (
-                <option value={formData.modelId}>{text.modelNotConfigured(formData.modelId)}</option>
+                <option value={formData.modelId} disabled>{text.modelNotConfigured(formData.modelId)}</option>
               )}
               {availableModels.map((model) => (
                 <option key={model.id} value={model.id}>
-                  {model.name}
+                  {model.label}
                 </option>
               ))}
             </select>
-          ) : (
-            <div className="p-3 bg-yellow-50 border border-yellow-200 rounded-lg text-sm text-yellow-800">
+          )}
+          {availableModels.length === 0 && (
+            <div className="mt-1 p-3 bg-yellow-50 border border-yellow-200 rounded-lg text-sm text-yellow-800">
               {text.noProviders}
             </div>
           )}
@@ -261,6 +259,9 @@ export function NodePropertiesPanel({
               value={reasoning}
               onChange={handleReasoningParamsChange}
             />
+            {selectedModel.model.source === 'provider' && !formData.reasoningParams && formData.temperature === undefined && (
+              <p className="mt-2 text-xs text-gray-600">{text.providerDefaultReasoning}</p>
+            )}
             {currentReasoningType === 'gemini-thinking' && (
               <p className="mt-2 text-xs text-gray-600">{text.defaultThinkingBudget}</p>
             )}

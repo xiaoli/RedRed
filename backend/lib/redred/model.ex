@@ -6,6 +6,10 @@ defmodule RedRed.Model do
   @max_reference_bytes 16 * 1024
   @max_agent_knowledge_bytes 32 * 1024
   @default_url "https://api.openai.com/v1"
+  @anthropic_host "api.anthropic.com"
+  @catalog_timeout 20_000
+  @catalog_pages 10
+  @openai_non_chat_prefixes ~w(text-embedding- text-moderation- omni-moderation- gpt-image- chatgpt-image- dall-e- whisper- tts- sora- gpt-realtime computer-use-preview)
   @connection_message %{"role" => "user", "content" => "Reply with the single word OK."}
   @http_errors %{
     400 => "badRequest",
@@ -20,6 +24,16 @@ defmodule RedRed.Model do
          {:ok, message} <- complete(connection, [@connection_message], 30_000),
          {:ok, _} <- reply_text([message["content"], message["refusal"]]) do
       :ok
+    end
+  end
+
+  def list_models(config) do
+    with {:ok, url, headers} <- provider_endpoint(config, "/models"),
+         headers = catalog_headers(url.host, headers),
+         deadline = System.monotonic_time(:millisecond) + @catalog_timeout,
+         {:ok, entries} <- model_pages(url, headers, deadline, @catalog_pages, nil, []),
+         {:ok, models} <- catalog_models(entries, url.host) do
+      {:ok, Enum.sort_by(models, &{String.downcase(&1.name), &1.id})}
     end
   end
 
@@ -241,8 +255,7 @@ defmodule RedRed.Model do
 
   defp connection(config) do
     with {:ok, model} <- model_id(config["modelId"]),
-         {:ok, url, basic_auth} <- endpoint(config["baseUrl"]),
-         {:ok, headers} <- headers(config["apiKey"], basic_auth) do
+         {:ok, url, headers} <- provider_endpoint(config, "/chat/completions") do
       body =
         %{"model" => model}
         |> Map.merge(Map.take(config, ["temperature"]))
@@ -258,17 +271,115 @@ defmodule RedRed.Model do
   end
 
   defp complete(connection, messages, timeout) do
-    Req.post(connection.url,
-      json: Map.put(connection.body, "messages", messages),
-      headers: connection.headers,
-      compressed: false,
-      raw: true,
-      retry: false,
-      redirect: false,
-      receive_timeout: timeout,
-      connect_options: [timeout: 10_000]
+    request_provider(:post, connection.url, connection.headers, timeout,
+      json: Map.put(connection.body, "messages", messages)
+    )
+    |> case do
+      {:ok, %{"choices" => [%{"message" => message} | _]}} when is_map(message) -> {:ok, message}
+      {:ok, %{"choices" => []}} -> {:error, %{kind: "emptyResponse"}}
+      {:ok, _} -> invalid_response()
+      error -> error
+    end
+  end
+
+  defp request_provider(method, url, headers, timeout, options \\ []) do
+    Req.request(
+      [
+        method: method,
+        url: url,
+        headers: headers,
+        compressed: false,
+        raw: true,
+        retry: false,
+        redirect: false,
+        receive_timeout: timeout,
+        connect_options: [timeout: min(timeout, 10_000)]
+      ] ++ options
     )
     |> response()
+  end
+
+  defp catalog_headers(@anthropic_host, headers),
+    do: [{"anthropic-version", "2026-10-21"} | headers]
+
+  defp catalog_headers(_host, headers), do: headers
+
+  defp model_pages(_url, _headers, _deadline, 0, _cursor, _pages), do: invalid_response()
+
+  defp model_pages(url, headers, deadline, remaining, cursor, pages) do
+    page_url = if cursor, do: URI.append_query(url, URI.encode_query(after_id: cursor)), else: url
+    timeout = deadline - System.monotonic_time(:millisecond)
+
+    with true <- timeout > 0,
+         {:ok, %{"data" => entries} = page} when is_list(entries) <-
+           request_provider(:get, page_url, headers, timeout) do
+      pages = [entries | pages]
+
+      case {url.host, page} do
+        {@anthropic_host, %{"has_more" => true, "last_id" => next}}
+        when is_binary(next) and next != "" and next != cursor ->
+          model_pages(url, headers, deadline, remaining - 1, next, pages)
+
+        {@anthropic_host, %{"has_more" => true}} ->
+          invalid_response()
+
+        _ ->
+          {:ok, Enum.concat(Enum.reverse(pages))}
+      end
+    else
+      false -> {:error, %{kind: "timeout"}}
+      {:ok, _} -> invalid_response()
+      error -> error
+    end
+  end
+
+  defp catalog_models(entries, host) do
+    Enum.reduce_while(entries, {:ok, []}, fn
+      %{"id" => id} = entry, {:ok, models} when is_binary(id) ->
+        cond do
+          String.trim(id) == "" ->
+            {:halt, invalid_response()}
+
+          text_model?(id, entry, host) ->
+            name =
+              Enum.find([entry["display_name"], entry["name"], id], fn name ->
+                is_binary(name) and String.trim(name) != ""
+              end)
+
+            {:cont, {:ok, [%{id: id, name: name} | models]}}
+
+          true ->
+            {:cont, {:ok, models}}
+        end
+
+      _, _ ->
+        {:halt, invalid_response()}
+    end)
+    |> case do
+      {:ok, models} -> {:ok, models |> Enum.reverse() |> Enum.uniq_by(& &1.id)}
+      error -> error
+    end
+  end
+
+  defp text_model?(_id, %{"architecture" => %{"output_modalities" => [_ | _] = modes}}, _host),
+    do: "text" in modes
+
+  defp text_model?(id, _entry, "api.openai.com"),
+    do:
+      not String.starts_with?(id, @openai_non_chat_prefixes) and
+        not Regex.match?(
+          ~r/\A(?:gpt-5(?:\.\d+)?-(?:codex|pro)|gpt-4o(?:-mini)?-(?:tts|transcribe|realtime))(?:-|\z)/,
+          id
+        ) and
+        id not in ["babbage-002", "davinci-002"]
+
+  defp text_model?(_id, _entry, _host), do: true
+
+  defp provider_endpoint(config, path) do
+    with {:ok, url, basic_auth} <- endpoint(config["baseUrl"], path),
+         {:ok, headers} <- headers(config["apiKey"], basic_auth) do
+      {:ok, url, headers}
+    end
   end
 
   defp model_id(id) when is_binary(id) do
@@ -280,20 +391,23 @@ defmodule RedRed.Model do
 
   defp model_id(_), do: {:error, %{kind: "missingModel"}}
 
-  defp endpoint(base) when base in [nil, ""], do: endpoint(@default_url)
+  defp endpoint(base, path) when base in [nil, ""], do: endpoint(@default_url, path)
 
-  defp endpoint(base) when is_binary(base) do
+  defp endpoint(base, suffix) when is_binary(base) do
     case String.trim(base) do
       "" ->
-        endpoint(@default_url)
+        endpoint(@default_url, suffix)
 
       base ->
         case URI.new(base) do
           {:ok, %URI{scheme: scheme, host: host, port: port} = uri}
           when scheme in ["http", "https"] and is_binary(host) and host != "" and
                  port in 1..65_535 ->
-            path = String.trim_trailing(uri.path || "", "/") <> "/chat/completions"
-            {:ok, %URI{uri | path: path, fragment: nil, userinfo: nil}, uri.userinfo}
+            path = String.trim_trailing(uri.path || "", "/") <> suffix
+
+            {:ok,
+             %URI{uri | host: String.downcase(host), path: path, fragment: nil, userinfo: nil},
+             uri.userinfo}
 
           _ ->
             {:error, %{kind: "invalidBaseUrl"}}
@@ -301,7 +415,7 @@ defmodule RedRed.Model do
     end
   end
 
-  defp endpoint(_), do: {:error, %{kind: "invalidBaseUrl"}}
+  defp endpoint(_, _), do: {:error, %{kind: "invalidBaseUrl"}}
 
   defp headers(nil, basic_auth), do: headers("", basic_auth)
 
@@ -320,14 +434,8 @@ defmodule RedRed.Model do
 
   defp response({:ok, %{status: status, body: body}}) when status in 200..299 do
     case JSON.decode(body) do
-      {:ok, %{"choices" => [%{"message" => message} | _]}} when is_map(message) ->
-        {:ok, message}
-
-      {:ok, %{"choices" => []}} ->
-        {:error, %{kind: "emptyResponse"}}
-
-      _ ->
-        {:error, %{kind: "invalidResponse"}}
+      {:ok, payload} -> {:ok, payload}
+      _ -> invalid_response()
     end
   end
 
@@ -343,6 +451,8 @@ defmodule RedRed.Model do
 
   defp response({:error, %Req.TransportError{reason: :timeout}}), do: {:error, %{kind: "timeout"}}
   defp response({:error, _}), do: {:error, %{kind: "network"}}
+
+  defp invalid_response, do: {:error, %{kind: "invalidResponse"}}
 
   defp explain(%{kind: kind}, locale) do
     {en, zh} =

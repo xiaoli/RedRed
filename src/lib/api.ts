@@ -1,6 +1,6 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { useSystemStore } from '../stores/useSystemStore';
-import type { AgentNodeData, AgentResult, PluginSummary, Workflow, WorkflowRun, WorkflowRunHistory } from '../types';
+import type { AgentNodeData, AgentResult, ModelInfo, PluginSummary, Workflow, WorkflowRun, WorkflowRunHistory } from '../types';
 import { LocalizedError, getLocale, getMessages } from './i18n';
 import { createId, parseWorkflow, serializeWorkflow } from './workflowFile';
 import type { WorkflowRunOptions } from './workflowLinks';
@@ -72,22 +72,36 @@ export function executeAgent(data: AgentNodeData, userMessage: string, projectId
   return invoke<AgentResult>('execute_agent_node', { config: agentConfig(data), userMessage, projectId, locale: getLocale() });
 }
 
-export function testModelConnection(config: { modelId: string; apiKey: string; baseUrl?: string }) {
-  return invoke<void>('test_model_connection', { config }).catch((problem: unknown) => {
-    throw new LocalizedError(({ settings: { connectionErrors } }) => {
-      if (typeof problem !== 'object' || problem === null || !('kind' in problem)) {
-        return connectionErrors.unavailable;
-      }
+type ProviderConnection = { apiKey: string; baseUrl?: string };
+
+function providerError(problem: unknown, catalog = false): LocalizedError {
+  return new LocalizedError(({ settings: { connectionErrors, catalogErrors } }) => {
+    if (typeof problem === 'object' && problem !== null && 'kind' in problem) {
       const { kind } = problem;
       if (kind === 'http' && 'status' in problem && typeof problem.status === 'number') {
         return connectionErrors.http(problem.status);
+      }
+      if (catalog && typeof kind === 'string' && Object.prototype.hasOwnProperty.call(catalogErrors, kind)) {
+        return catalogErrors[kind as keyof typeof catalogErrors];
       }
       if (typeof kind === 'string' && Object.prototype.hasOwnProperty.call(connectionErrors, kind)) {
         const text = connectionErrors[kind as keyof typeof connectionErrors];
         if (typeof text === 'string') return text;
       }
-      return connectionErrors.unavailable;
-    });
+    }
+    return catalog ? catalogErrors.unavailable : connectionErrors.unavailable;
+  });
+}
+
+export function testModelConnection(config: ProviderConnection & { modelId: string }) {
+  return invoke<void>('test_model_connection', { config }).catch((problem: unknown) => {
+    throw providerError(problem);
+  });
+}
+
+export function listProviderModels(config: ProviderConnection) {
+  return invoke<Pick<ModelInfo, 'id' | 'name'>[]>('list_provider_models', { config }).catch((problem: unknown) => {
+    throw providerError(problem, true);
   });
 }
 

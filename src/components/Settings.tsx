@@ -1,9 +1,10 @@
 import { lazy, Suspense, useRef, useState } from 'react';
-import { AlertCircle, CheckCircle2, LoaderCircle, Play, Plus, Save, Settings as SettingsIcon, Trash2, X } from 'lucide-react';
+import { AlertCircle, CheckCircle2, LoaderCircle, Play, Plus, RefreshCw, Save, Settings as SettingsIcon, Trash2, X } from 'lucide-react';
 import { asError, errorText, useMessages } from '../lib/i18n';
-import { testModelConnection } from '../lib/api';
+import { listProviderModels, testModelConnection } from '../lib/api';
 import { createId } from '../lib/workflowFile';
 import { useSystemStore } from '../stores/useSystemStore';
+import { defaultModelBaseUrl, mergeProviderModels, needsModelApiKey } from '../utils/modelConfig';
 import { LanguageSelect } from './LanguageSelect';
 import { PluginSettings } from './PluginSettings';
 import type { PluginSummary, ProviderConfig } from '../types';
@@ -30,6 +31,20 @@ type ConnectionTest = { modelId: string } & (
 );
 
 type ProviderDraft = Omit<ProviderConfig, 'id'> & { id?: string };
+type CatalogStatus =
+  | { status: 'pending' }
+  | { status: 'loaded'; count: number; saved: boolean }
+  | { status: 'failed'; error: Error };
+
+function providerConnection(provider: ProviderDraft) {
+  return { apiKey: provider.apiKey.trim(), baseUrl: provider.baseURL?.trim() || defaultModelBaseUrl };
+}
+
+function sameConnection(first: ProviderDraft, second: ProviderDraft): boolean {
+  const left = providerConnection(first);
+  const right = providerConnection(second);
+  return left.apiKey === right.apiKey && left.baseUrl === right.baseUrl;
+}
 
 export function Settings({ isOpen, onClose, canTryExample, onTryExample, plugins, pluginError, onRefreshPlugins }: SettingsProps) {
   const messages = useMessages();
@@ -38,56 +53,97 @@ export function Settings({ isOpen, onClose, canTryExample, onTryExample, plugins
   const [section, setSection] = useState<'providers' | 'plugins' | 'about'>('providers');
   const [editingProvider, setEditingProvider] = useState<ProviderDraft | null>(null);
   const [connectionTest, setConnectionTest] = useState<ConnectionTest | null>(null);
+  const [catalog, setCatalog] = useState<CatalogStatus | null>(null);
   const testRequestId = useRef(0);
+  const catalogRequestId = useRef(0);
 
   const invalidateTest = () => {
     testRequestId.current += 1;
     setConnectionTest(null);
   };
 
+  function invalidateCatalog() {
+    catalogRequestId.current += 1;
+    setCatalog(null);
+  }
+
+  function editProvider(provider: ProviderDraft | null) {
+    invalidateTest();
+    invalidateCatalog();
+    setEditingProvider(provider);
+  }
+
   if (!isOpen) return null;
 
-  const handleSaveProvider = () => {
-    const name = editingProvider?.name.trim();
-    if (!editingProvider || !name) {
+  const loadingCatalog = catalog?.status === 'pending';
+  const missingKey = editingProvider && needsModelApiKey(editingProvider.baseURL) && !editingProvider.apiKey.trim();
+
+  function saveProvider(draft: ProviderDraft): ProviderConfig {
+    const provider: ProviderConfig = {
+      ...draft,
+      id: draft.id ?? createId('provider'),
+      name: draft.name.trim(),
+      apiKey: draft.apiKey.trim(),
+      baseURL: draft.baseURL?.trim(),
+    };
+    if (draft.id) updateProvider(draft.id, provider);
+    else addProvider(provider);
+    return provider;
+  }
+
+  function saveDraft(tryModel?: string) {
+    if (!editingProvider || loadingCatalog) return;
+    if (!editingProvider.name.trim()) {
       alert(text.providerNameRequired);
       return;
     }
+    if (!tryModel && !missingKey && !editingProvider.modelsSynced && !catalog) {
+      void fetchModels(editingProvider, true);
+      return;
+    }
+    const provider = saveProvider(editingProvider);
+    editProvider(null);
+    if (tryModel) onTryExample(`${provider.id}/${tryModel}`);
+  }
 
-    const provider: ProviderConfig = {
-      ...editingProvider,
-      id: editingProvider.id ?? createId('provider'),
-      name,
-      apiKey: editingProvider.apiKey.trim(),
-      baseURL: editingProvider.baseURL?.trim(),
-    };
-    if (editingProvider.id) updateProvider(editingProvider.id, provider);
-    else addProvider(provider);
-
+  async function fetchModels(draft: ProviderDraft, save: boolean) {
+    const requestId = ++catalogRequestId.current;
     invalidateTest();
-    setEditingProvider(null);
-    return provider.id;
-  };
+    setCatalog({ status: 'pending' });
+    try {
+      const models = await listProviderModels(providerConnection(draft));
+      if (requestId !== catalogRequestId.current) return;
+      const updated = { ...draft, models: mergeProviderModels(draft.models, models), modelsSynced: true };
+      setEditingProvider(save ? saveProvider(updated) : updated);
+      setCatalog({ status: 'loaded', count: models.length, saved: save });
+    } catch (problem) {
+      if (requestId !== catalogRequestId.current) return;
+      if (save) setEditingProvider(saveProvider(draft));
+      setCatalog({ status: 'failed', error: asError(problem) });
+    }
+  }
+
+  function updateConnection(values: Pick<Partial<ProviderDraft>, 'apiKey' | 'baseURL'>) {
+    if (!editingProvider) return;
+    const next = { ...editingProvider, ...values };
+    if (sameConnection(next, editingProvider)) {
+      // A whitespace edit does not change the destination or its model catalog.
+      if (!loadingCatalog) setEditingProvider(next);
+      return;
+    }
+    invalidateTest();
+    invalidateCatalog();
+    const saved = config.providers.find(({ id }) => id === next.id);
+    const useSavedCatalog = saved && sameConnection(next, saved);
+    setEditingProvider({
+      ...next,
+      models: useSavedCatalog ? saved.models : next.models.filter((model) => model.source !== 'provider'),
+      modelsSynced: useSavedCatalog ? saved.modelsSynced : false,
+    });
+  }
 
   const handleTryExample = () => {
-    if (!canTryExample || connectionTest?.status !== 'passed') return;
-    const providerId = handleSaveProvider();
-    if (providerId) onTryExample(`${providerId}/${connectionTest.modelId}`);
-  };
-
-  const handleAddNew = () => {
-    invalidateTest();
-    setEditingProvider({
-      name: '',
-      apiKey: '',
-      baseURL: '',
-      models: [],
-    });
-  };
-
-  const handleEditProvider = (provider: ProviderConfig) => {
-    invalidateTest();
-    setEditingProvider({ ...provider });
+    if (canTryExample && connectionTest?.status === 'passed') saveDraft(connectionTest.modelId);
   };
 
   const handleAddModel = () => {
@@ -103,7 +159,7 @@ export function Settings({ isOpen, onClose, canTryExample, onTryExample, plugins
       invalidateTest();
       setEditingProvider({
         ...editingProvider,
-        models: [...editingProvider.models, { id: modelId, name: modelName }],
+        models: [...editingProvider.models, { id: modelId, name: modelName, source: 'manual' }],
       });
     }
   };
@@ -118,15 +174,11 @@ export function Settings({ isOpen, onClose, canTryExample, onTryExample, plugins
   };
 
   const handleTestModel = async (modelId: string) => {
-    if (!editingProvider || connectionTest?.status === 'pending') return;
+    if (!editingProvider || loadingCatalog || connectionTest?.status === 'pending') return;
     const requestId = ++testRequestId.current;
     setConnectionTest({ modelId, status: 'pending' });
     try {
-      await testModelConnection({
-        modelId,
-        apiKey: editingProvider.apiKey.trim(),
-        baseUrl: editingProvider.baseURL?.trim() || undefined,
-      });
+      await testModelConnection({ ...providerConnection(editingProvider), modelId });
       if (requestId === testRequestId.current) {
         setConnectionTest({ modelId, status: 'passed' });
       }
@@ -150,6 +202,7 @@ export function Settings({ isOpen, onClose, canTryExample, onTryExample, plugins
             <button
               onClick={() => {
                 invalidateTest();
+                invalidateCatalog();
                 onClose();
               }}
               aria-label={common.closeSettings}
@@ -195,7 +248,7 @@ export function Settings({ isOpen, onClose, canTryExample, onTryExample, plugins
             <div className="flex items-center justify-between mb-4">
               <h3 className="font-medium text-gray-700">{text.providerList}</h3>
               <button
-                onClick={handleAddNew}
+                onClick={() => editProvider({ name: '', apiKey: '', baseURL: '', models: [] })}
                 aria-label={text.addProvider}
                 className="p-1 text-blue-600 hover:text-blue-700"
               >
@@ -217,7 +270,7 @@ export function Settings({ isOpen, onClose, canTryExample, onTryExample, plugins
                   key={provider.id}
                   type="button"
                   aria-pressed={editingProvider?.id === provider.id}
-                  onClick={() => handleEditProvider(provider)}
+                  onClick={() => editProvider(provider)}
                   className={`w-full rounded-lg border p-3 text-left transition-colors ${
                     editingProvider?.id === provider.id
                       ? 'border-blue-500 bg-blue-50'
@@ -245,6 +298,7 @@ export function Settings({ isOpen, onClose, canTryExample, onTryExample, plugins
                     id="provider-name"
                     type="text"
                     value={editingProvider.name}
+                    disabled={loadingCatalog}
                     onChange={(e) =>
                       setEditingProvider({ ...editingProvider, name: e.target.value })
                     }
@@ -261,10 +315,7 @@ export function Settings({ isOpen, onClose, canTryExample, onTryExample, plugins
                     id="provider-key"
                     type="password"
                     value={editingProvider.apiKey}
-                    onChange={(e) => {
-                      invalidateTest();
-                      setEditingProvider({ ...editingProvider, apiKey: e.target.value });
-                    }}
+                    onChange={(e) => updateConnection({ apiKey: e.target.value })}
                     placeholder="sk-..."
                     className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
                   />
@@ -278,11 +329,8 @@ export function Settings({ isOpen, onClose, canTryExample, onTryExample, plugins
                     id="provider-url"
                     type="text"
                     value={editingProvider.baseURL || ''}
-                    onChange={(e) => {
-                      invalidateTest();
-                      setEditingProvider({ ...editingProvider, baseURL: e.target.value });
-                    }}
-                    placeholder="https://api.openai.com/v1"
+                    onChange={(e) => updateConnection({ baseURL: e.target.value })}
+                    placeholder={defaultModelBaseUrl}
                     className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
                   />
                   <p className="text-xs text-gray-500 mt-1">
@@ -292,18 +340,43 @@ export function Settings({ isOpen, onClose, canTryExample, onTryExample, plugins
 
                 {/* Models */}
                 <div>
-                  <div className="flex items-center justify-between mb-2">
-                    <label className="block text-sm font-medium text-gray-700">
+                  <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-sm font-medium text-gray-700">
                       {text.models}
-                    </label>
-                    <button
-                      onClick={handleAddModel}
-                      className="text-xs text-blue-600 hover:text-blue-700 flex items-center gap-1"
-                    >
-                      <Plus className="w-4 h-4" />
-                      {text.addModel}
-                    </button>
+                    </h3>
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                      <button
+                        type="button"
+                        disabled={loadingCatalog || !!missingKey}
+                        onClick={() => void fetchModels(editingProvider, false)}
+                        className="inline-flex items-center gap-1 rounded border border-blue-200 px-2 py-1 text-xs font-medium text-blue-700 hover:bg-blue-50 disabled:opacity-50"
+                      >
+                        <RefreshCw aria-hidden="true" className={`h-3.5 w-3.5 ${loadingCatalog ? 'animate-spin' : ''}`} />
+                        {editingProvider.modelsSynced ? text.refreshModels : text.fetchModels}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={loadingCatalog}
+                        onClick={handleAddModel}
+                        className="inline-flex items-center gap-1 text-xs text-blue-700 hover:text-blue-900 disabled:opacity-50"
+                      >
+                        <Plus aria-hidden="true" className="h-4 w-4" />
+                        {text.addModel}
+                      </button>
+                    </div>
                   </div>
+                  {missingKey && <p className="mb-2 text-xs text-gray-600">{text.catalogNeedsKey}</p>}
+                  {loadingCatalog && <p role="status" className="mb-2 text-sm text-blue-700">{text.fetchingModels}</p>}
+                  {catalog?.status === 'loaded' && (
+                    <p role="status" className="mb-2 text-sm text-slate-600">
+                      {text.modelsFetched(catalog.count)}{!catalog.saved && ` ${text.saveModelList}`}
+                    </p>
+                  )}
+                  {catalog?.status === 'failed' && (
+                    <p role="alert" className="mb-2 break-words text-sm text-red-700">
+                      {text.catalogError(errorText(catalog.error, messages))}
+                    </p>
+                  )}
 
                   <div className="space-y-2">
                     {editingProvider.models.map((model) => (
@@ -320,7 +393,7 @@ export function Settings({ isOpen, onClose, canTryExample, onTryExample, plugins
                             <button
                               type="button"
                               aria-label={text.testModelConnection(model.name)}
-                              disabled={connectionTest?.status === 'pending'}
+                              disabled={loadingCatalog || !!missingKey || connectionTest?.status === 'pending'}
                               onClick={() => void handleTestModel(model.id)}
                               className="rounded border border-blue-200 px-2 py-1 text-xs text-blue-700 hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-50"
                             >
@@ -328,6 +401,7 @@ export function Settings({ isOpen, onClose, canTryExample, onTryExample, plugins
                             </button>
                             <button
                               type="button"
+                              disabled={loadingCatalog}
                               onClick={() => handleRemoveModel(model.id)}
                               aria-label={text.removeModel(model.name)}
                               className="text-red-600 hover:text-red-700"
@@ -380,18 +454,16 @@ export function Settings({ isOpen, onClose, canTryExample, onTryExample, plugins
                 {/* Actions */}
                 <div className="flex items-center gap-3 pt-4 border-t border-gray-200">
                   <button
-                    onClick={handleSaveProvider}
-                    className="flex items-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700"
+                    disabled={loadingCatalog}
+                    onClick={() => saveDraft()}
+                    className="flex items-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:opacity-50"
                   >
                     <Save className="w-4 h-4" />
                     {common.save}
                   </button>
 
                   <button
-                    onClick={() => {
-                      invalidateTest();
-                      setEditingProvider(null);
-                    }}
+                    onClick={() => editProvider(null)}
                     className="px-4 py-2 text-gray-700 border border-gray-300 rounded-lg hover:bg-gray-50"
                   >
                     {common.cancel}
@@ -401,9 +473,8 @@ export function Settings({ isOpen, onClose, canTryExample, onTryExample, plugins
                     <button
                       onClick={() => {
                         if (confirm(text.confirmRemoveProvider)) {
-                          invalidateTest();
                           removeProvider(editingProvider.id!);
-                          setEditingProvider(null);
+                          editProvider(null);
                         }
                       }}
                       aria-label={text.removeProvider}

@@ -119,10 +119,22 @@ async fn test_model_connection(backend: State<'_, Service>, config: Value) -> Re
         .request::<Value>(Method::POST, "/v1/model-connection", Some(config))
         .await
         .map(|_| ())
-        .map_err(|error| match error {
-            Error::Response(body) if body["kind"].is_string() => body,
-            _ => json!({ "kind": "backgroundUnavailable" }),
-        })
+        .map_err(provider_error)
+}
+
+#[tauri::command]
+async fn list_provider_models(backend: State<'_, Service>, config: Value) -> Result<Value, Value> {
+    backend
+        .request(Method::POST, "/v1/model-catalog", Some(config))
+        .await
+        .map_err(provider_error)
+}
+
+fn provider_error(error: Error) -> Value {
+    match error {
+        Error::Response(body) if body["kind"].is_string() => body,
+        _ => json!({ "kind": "backgroundUnavailable" }),
+    }
 }
 
 #[tauri::command]
@@ -375,6 +387,7 @@ pub fn run() {
             validate_agent_output_schema,
             execute_agent_node,
             test_model_connection,
+            list_provider_models,
             start_workflow,
             cancel_workflow,
             list_workflow_runs,

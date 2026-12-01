@@ -6,6 +6,7 @@ import { meetingExampleId } from '../lib/workflowExamples';
 import type { WorkflowRunOptions } from '../lib/workflowLinks';
 import type { useWorkflowRun } from '../hooks/useWorkflowRun';
 import { useSystemStore } from '../stores/useSystemStore';
+import { availableModelOptions } from '../utils/modelConfig';
 import type { Workflow } from '../types';
 import { WorkflowRunResults } from './WorkflowRunResults';
 
@@ -53,15 +54,7 @@ export function WorkflowRunPanel({ workflow, execution, onClose, visible, fileBu
   const completedMinutes = meetingExample && run?.status === 'completed' && run.workflowId === workflow.id
     ? run.nodes.find((node) => node.nodeType === 'output' && node.status === 'completed')?.result?.output
     : undefined;
-  const models = example ? providers.flatMap((provider) => {
-    const baseURL = provider.baseURL?.trim().replace(/\/+$/, '') || 'https://api.openai.com/v1';
-    if (baseURL === 'https://api.openai.com/v1' && !provider.apiKey.trim()) return [];
-    return provider.models.map((model) => ({
-      id: provider.id + '/' + model.id,
-      label: model.name + ' · ' + provider.name,
-      providerName: provider.name,
-    }));
-  }) : [];
+  const models = example ? availableModelOptions(providers) : [];
   const defaultModelIds = [...new Set(workflow.nodes.flatMap((node) => node.type === 'agent' ? [node.data.modelId] : []))];
   const defaultModelReady = defaultModelIds.every((id) => models.some((model) => model.id === id));
   const defaultModelId = defaultModelReady && defaultModelIds.length === 1 ? defaultModelIds[0] : '';

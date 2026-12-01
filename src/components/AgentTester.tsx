@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Play, X, Loader2 } from 'lucide-react';
 import { executeAgent } from '../lib/api';
 import { asError, errorText, useListFormatter, useMessages } from '../lib/i18n';
+import { useSystemStore } from '../stores/useSystemStore';
 import type { AgentNodeData, AgentResult } from '../types';
 import { AgentResultView } from './AgentResultView';
 import { LanguageSelect } from './LanguageSelect';
@@ -16,6 +17,7 @@ export function AgentTester({ nodeData, projectId, onClose }: AgentTesterProps) 
   const messages = useMessages();
   const { node, run } = messages;
   const list = useListFormatter();
+  const model = useSystemStore((state) => state.getModelById(nodeData.modelId)?.model.name);
   const [message, setMessage] = useState('');
   const [result, setResult] = useState<AgentResult | null>(null);
   const [running, setRunning] = useState(false);
@@ -40,7 +42,9 @@ export function AgentTester({ nodeData, projectId, onClose }: AgentTesterProps) 
         <header className="flex items-center justify-between gap-3 border-b border-gray-200 px-6 py-4">
           <div className="min-w-0">
             <h2 id="test-title" className="break-words text-lg font-semibold text-gray-800">{run.testTitle(nodeData.label)}</h2>
-            <p className="break-words text-xs text-gray-600">{nodeData.modelId || node.noModel}</p>
+            <p className="break-words text-xs text-gray-600">
+              {model ?? (nodeData.modelId ? node.modelNotConfigured(nodeData.modelId) : node.noModel)}
+            </p>
           </div>
           <div className="flex items-center gap-2">
             <LanguageSelect />
@@ -66,7 +70,7 @@ export function AgentTester({ nodeData, projectId, onClose }: AgentTesterProps) 
           <button
             type="button"
             onClick={() => void handleExecute()}
-            disabled={running || !nodeData.modelId || !message.trim()}
+            disabled={running || !model || !message.trim()}
             className="flex w-full items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-white hover:bg-blue-700 disabled:opacity-50"
           >
             {running ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}

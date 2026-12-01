@@ -5,6 +5,7 @@ export interface ProviderConfig {
   apiKey: string;
   baseURL?: string;
   models: ModelInfo[];
+  modelsSynced?: boolean;
 }
 
 // 推理参数类型
@@ -17,6 +18,7 @@ export type ReasoningParamType =
 export interface ModelInfo {
   id: string;
   name: string;
+  source?: 'provider' | 'manual';
   description?: string;
   contextWindow?: number;
   // 推理参数配置
