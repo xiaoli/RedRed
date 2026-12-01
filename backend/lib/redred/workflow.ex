@@ -6,11 +6,14 @@ defmodule RedRed.Workflow do
 
   def valid_id?(id), do: is_binary(id) and Regex.match?(~r/\Arun-elixir-[0-9a-f]{32}\z/, id)
 
-  def prepare(%{
-        "run" => %{"id" => id, "workflowId" => workflow_id, "workflowName" => name},
-        "request" => %{"nodes" => nodes, "edges" => edges, "inputs" => inputs} = request,
-        "locale" => locale
-      })
+  def prepare(
+        %{
+          "run" => %{"id" => id, "workflowId" => workflow_id, "workflowName" => name},
+          "request" => %{"nodes" => nodes, "edges" => edges, "inputs" => inputs} = request,
+          "locale" => locale
+        },
+        trigger
+      )
       when is_binary(workflow_id) and is_binary(name) and is_list(nodes) and is_list(edges) and
              is_map(inputs) and locale in ["en", "zh-CN"] do
     with true <- valid_id?(id),
@@ -28,7 +31,7 @@ defmodule RedRed.Workflow do
         "status" => "running",
         "startedAt" => now(),
         "finishedAt" => nil,
-        "trigger" => %{"type" => "manual"},
+        "trigger" => trigger,
         "nodes" => Enum.map(nodes, &initial_node/1),
         "error" => nil
       }
@@ -40,7 +43,7 @@ defmodule RedRed.Workflow do
     end
   end
 
-  def prepare(_), do: :error
+  def prepare(_, _), do: :error
 
   def execute(id, graph, locale) do
     state = %{

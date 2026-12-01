@@ -235,11 +235,7 @@ async fn start_elixir_run(
     let result = match backend.required().await {
         Ok(backend) => {
             let result = backend
-                .request::<workflow::WorkflowRun>(
-                    Method::POST,
-                    "/v1/runs",
-                    Some(json!({ "run": run, "request": request, "locale": locale })),
-                )
+                .start_run(&run, &request, locale, workflow::RunTrigger::Manual)
                 .await;
             // A lost response can leave the project running in Elixir.
             if let Some(guard) = guard.filter(|_| match &result {
@@ -247,7 +243,9 @@ async fn start_elixir_run(
                 Err(Error::RequestFailed) => true,
                 _ => false,
             }) {
-                tokio::spawn(watch_elixir_run(backend, guard));
+                tokio::spawn(async move {
+                    watch_elixir_run(&backend, &guard).await;
+                });
             }
             result
         }
@@ -257,20 +255,12 @@ async fn start_elixir_run(
         Ok(run) => Ok(Some(run)),
         Err(Error::Unavailable | Error::VerificationFailed) if allow_desktop_fallback => Ok(None),
         // The service rejected the graph before accepting a run.
-        Err(Error::Response(ref value))
-            if allow_desktop_fallback
-                && matches!(
-                    value["error"].as_str(),
-                    Some("unsupportedWorkflow" | "invalidWorkflow")
-                ) =>
-        {
-            Ok(None)
-        }
+        Err(error) if allow_desktop_fallback && error.workflow_rejected() => Ok(None),
         Err(error) => Err(error.message(locale)),
     }
 }
 
-async fn watch_elixir_run(backend: elixir_backend::Backend, guard: RunGuard) {
+async fn watch_elixir_run(backend: &elixir_backend::Backend, guard: &RunGuard) {
     use elixir_backend::Error;
 
     let path = format!("/v1/runs/{}", guard.run.id);
@@ -342,6 +332,13 @@ pub(crate) async fn execute_run(
             return Err(locale
                 .text("This run ID already exists.", "此运行 ID 已存在")
                 .into());
+        }
+        Err(error) if matches!(&run.summary.trigger, workflow::RunTrigger::Schedule { .. }) => {
+            return Err(message!(
+                locale,
+                "Could not save the scheduled run: {error}",
+                "无法保存定时运行：{error}"
+            ));
         }
         Err(_) => false,
     };
@@ -472,6 +469,15 @@ async fn delete_workflow_run(
     run_id: String,
     locale: Locale,
 ) -> Result<(), String> {
+    let directory = app_data_directory(&app)?;
+    if project_schedule::has_pending_run(&directory, &run_id) {
+        return Err(locale
+            .text(
+                "Wait for the scheduled run to be saved before deleting it.",
+                "请等定时运行完成保存，再删除记录。",
+            )
+            .into());
+    }
     if elixir_backend::is_run_id(&run_id) {
         let backend = backend
             .required()
@@ -492,7 +498,7 @@ async fn delete_workflow_run(
             )
             .into());
     }
-    history::delete(&app_data_directory(&app)?.join("runs"), &run_id, locale)
+    history::delete(&directory.join("runs"), &run_id, locale)
 }
 
 #[tauri::command]
@@ -871,6 +877,7 @@ pub fn run() {
         .expect("error while building RedRed")
         .run(|app, event| {
             if matches!(event, RunEvent::Exit) {
+                app.state::<project_schedule::ProjectSchedules>().shutdown();
                 app.state::<ElixirService>().shutdown();
             }
         });

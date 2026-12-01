@@ -1,23 +1,31 @@
 use crate::{
+    elixir_backend::{Backend, Error, Service},
     history,
     locale::Locale,
-    workflow::{self, RunIdentity, RunTrigger, WorkflowRequest},
+    workflow::{self, RunIdentity, RunStatus, RunTrigger, WorkflowRequest},
     workflow_library, ActiveWorkflow,
 };
 use chrono::{DateTime, Local, NaiveDateTime, NaiveTime, TimeZone};
+use reqwest::Method;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     fs::File,
     io::{self, ErrorKind},
-    path::Path,
-    sync::Mutex,
+    path::{Path, PathBuf},
+    sync::OnceLock,
     time::Duration,
 };
 use tauri::{AppHandle, Emitter, Manager, State};
+use tokio::{
+    sync::{Mutex, Notify},
+    task::JoinHandle,
+};
+use tokio_util::sync::CancellationToken;
 
-const SCHEDULE_FILE: &str = "project-schedules.json";
+pub(crate) const SCHEDULE_FILE: &str = "project-schedules.json";
 const POLL_INTERVAL: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Deserialize)]
@@ -39,6 +47,26 @@ struct ScheduledTrigger {
     scheduled_at: u64,
 }
 
+impl ScheduledTrigger {
+    fn elixir_run_id(&self) -> String {
+        format!("run-elixir-{}", self.run_id.trim_start_matches("run-"))
+    }
+
+    fn identity(&self, id: String, plan: &ProjectScheduleSpec) -> RunIdentity {
+        RunIdentity {
+            id,
+            workflow_id: format!("project:{}", self.project_id),
+            workflow_name: plan.project_name.clone(),
+        }
+    }
+
+    fn source(&self) -> RunTrigger {
+        RunTrigger::Schedule {
+            scheduled_at: self.scheduled_at,
+        }
+    }
+}
+
 #[derive(Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct PersistedScheduleState {
@@ -48,39 +76,42 @@ struct PersistedScheduleState {
 
 #[derive(Default)]
 struct SchedulerState {
-    plans: HashMap<String, ProjectScheduleSpec>,
-    persisted: PersistedScheduleState,
+    plans: BTreeMap<String, ProjectScheduleSpec>,
     sync_session: Option<String>,
     sync_revision: u64,
-    persistence_ready: bool,
-    persistence_error: Option<String>,
-    persistence_dirty: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct ProjectSchedules {
     inner: Mutex<SchedulerState>,
-    persistence_lock: tokio::sync::Mutex<()>,
+    changed: Notify,
+    storage: OnceLock<Result<File, String>>,
+    shutdown: CancellationToken,
+}
+
+impl ProjectSchedules {
+    pub(crate) fn shutdown(&self) {
+        self.shutdown.cancel();
+    }
+
+    fn check_storage(&self) -> Result<(), String> {
+        match self.storage.get() {
+            Some(Ok(_)) => Ok(()),
+            Some(Err(error)) => Err(error.clone()),
+            None => Err("Project schedule storage is not ready.".into()),
+        }
+    }
 }
 
 #[tauri::command]
 pub(crate) async fn sync_project_schedules(
-    app: AppHandle,
     state: State<'_, ProjectSchedules>,
     schedules: Vec<ProjectScheduleSpec>,
     session_id: String,
     revision: u64,
 ) -> Result<(), String> {
-    {
-        let scheduler = state.inner.lock().map_err(|error| error.to_string())?;
-        if !scheduler.persistence_ready {
-            return Err(scheduler
-                .persistence_error
-                .clone()
-                .unwrap_or_else(|| "Project schedule storage is not ready.".to_owned()));
-        }
-    }
-    let mut plans = HashMap::new();
+    state.check_storage()?;
+    let mut plans = BTreeMap::new();
     for mut plan in schedules {
         parse_daily_time(&plan.daily_at).map_err(|_| {
             plan.locale
@@ -94,231 +125,315 @@ pub(crate) async fn sync_project_schedules(
         plans.insert(plan.project_id.clone(), plan);
     }
 
-    let path = app
-        .path()
-        .app_data_dir()
-        .map_err(|error| error.to_string())?;
+    let mut scheduler = state.inner.lock().await;
+    if scheduler.sync_session.as_deref() == Some(session_id.as_str())
+        && revision <= scheduler.sync_revision
     {
-        let mut scheduler = state.inner.lock().map_err(|error| error.to_string())?;
-        if scheduler.sync_session.as_deref() == Some(session_id.as_str())
-            && revision <= scheduler.sync_revision
-        {
-            return Ok(());
-        }
-        scheduler.plans = plans;
-        scheduler.sync_session = Some(session_id);
-        scheduler.sync_revision = revision;
-        let configured: std::collections::HashSet<_> = scheduler.plans.keys().cloned().collect();
-        let previous_pending = scheduler.persisted.pending.clone();
-        scheduler
-            .persisted
-            .pending
-            .retain(|trigger| configured.contains(&trigger.project_id));
-        scheduler.persistence_dirty |= scheduler.persisted.pending != previous_pending;
-    };
-    let persisted = persist_current(&state, &path).await?;
-    clear_dirty_if_unchanged(&state, &persisted);
+        return Ok(());
+    }
+    scheduler.plans = plans;
+    scheduler.sync_session = Some(session_id);
+    scheduler.sync_revision = revision;
+    state.changed.notify_one();
     Ok(())
+}
+
+pub(crate) fn initialize(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<ProjectSchedules>();
+    state.storage.get_or_init(|| {
+        let directory = app
+            .path()
+            .app_data_dir()
+            .map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+        let lock = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(directory.join("project-schedules.lock"))
+            .map_err(|error| error.to_string())?;
+        // One desktop process coordinates scheduled runs in this workspace.
+        lock.try_lock().map_err(|error| error.to_string())?;
+        load_persisted(&directory).map_err(|error| error.to_string())?;
+        Ok(lock)
+    });
+    state.check_storage()
 }
 
 pub(crate) async fn run_scheduler(app: AppHandle) {
     let directory = match app.path().app_data_dir() {
         Ok(directory) => directory,
         Err(error) => {
-            eprintln!(
-                "Could not locate the application data directory for project schedules: {error}"
-            );
+            eprintln!("Could not locate project schedule storage: {error}");
             return;
         }
     };
-    if let Some(state) = app.try_state::<ProjectSchedules>() {
-        let scheduler = state.inner.lock().unwrap();
-        if !scheduler.persistence_ready {
-            if let Some(error) = &scheduler.persistence_error {
-                eprintln!("Project schedules are disabled because saved schedule state could not be loaded: {error}");
-            }
-            return;
-        }
-    } else {
+    let state = app.state::<ProjectSchedules>();
+    if state.check_storage().is_err() {
         return;
     }
 
     let mut interval = tokio::time::interval(POLL_INTERVAL);
+    let mut execution: Option<JoinHandle<()>> = None;
     loop {
-        interval.tick().await;
-        let state = app.state::<ProjectSchedules>();
-        let active = app.state::<ActiveWorkflow>();
-        let now = Local::now();
-        let should_persist = {
-            let mut scheduler = state.inner.lock().unwrap();
-            let mut changed = false;
-            let mut plan_times: Vec<_> = scheduler
-                .plans
-                .iter()
-                .map(|(project_id, plan)| (project_id.clone(), plan.daily_at.clone()))
-                .collect();
-            plan_times.sort_by(|left, right| left.0.cmp(&right.0));
-            for (project_id, daily_at) in plan_times {
-                let Ok(daily_time) = parse_daily_time(&daily_at) else {
-                    continue;
-                };
-                if let Some((date, scheduled_at)) = due_occurrence(now, daily_time) {
-                    changed |=
-                        enqueue_if_new(&mut scheduler.persisted, &project_id, &date, scheduled_at);
-                }
-            }
-            scheduler.persistence_dirty |= changed;
-            scheduler.persistence_dirty
+        tokio::select! {
+            biased;
+            _ = state.shutdown.cancelled() => return,
+            _ = interval.tick() => {}
+            _ = state.changed.notified() => {}
+        }
+        let queue = match app.state::<Service>().schedule_backend().await {
+            Ok(Some(backend)) => ScheduleQueue::Elixir(backend),
+            Ok(None) => ScheduleQueue::Desktop,
+            Err(_) => continue,
         };
 
-        if should_persist {
-            match persist_current(&state, &directory).await {
-                Ok(persisted) => clear_dirty_if_unchanged(&state, &persisted),
-                Err(error) => {
-                    eprintln!("Could not save project schedule state: {error}");
-                    continue;
-                }
+        let scheduler = state.inner.lock().await;
+        // Wait for the workflow library to load before removing unconfigured plans.
+        if scheduler.sync_session.is_none() {
+            continue;
+        }
+        let trigger = match queue.advance(&directory, &scheduler.plans).await {
+            Ok(Some(trigger)) => trigger,
+            Ok(None) => continue,
+            Err(error) => {
+                eprintln!("Could not update project schedules: {error}");
+                continue;
             }
-        }
+        };
 
-        let candidate = state
-            .inner
-            .lock()
-            .unwrap()
-            .persisted
-            .pending
-            .front()
-            .cloned();
-        let Some(candidate) = candidate else {
-            continue;
-        };
-        if history::exists(&directory.join("runs"), &candidate.run_id) {
-            remove_pending(&state, &directory, &candidate.run_id).await;
+        if state.shutdown.is_cancelled()
+            || execution.as_ref().is_some_and(|run| !run.is_finished())
+            || app.state::<ActiveWorkflow>().id().is_some()
+        {
             continue;
         }
-        let (trigger, plan, guard) = {
-            let scheduler = state.inner.lock().unwrap();
-            let Some(trigger) = scheduler
-                .persisted
-                .pending
-                .front()
-                .filter(|trigger| trigger.run_id == candidate.run_id)
-                .cloned()
-            else {
-                continue;
-            };
-            let Some(plan) = scheduler.plans.get(&trigger.project_id).cloned() else {
-                continue;
-            };
-            let Some(guard) = active.try_start(&trigger.run_id) else {
-                continue;
-            };
-            (trigger, plan, guard)
+        let Some(plan) = scheduler.plans.get(&trigger.project_id).cloned() else {
+            continue;
         };
-        let app = app.clone();
-        let directory = directory.clone();
-        tokio::spawn(async move {
-            let identity = RunIdentity {
-                id: trigger.run_id.clone(),
-                workflow_id: format!("project:{}", plan.project_id),
-                workflow_name: plan.project_name,
-            };
-            let mut run = workflow::WorkflowRun::new(identity, Some(&plan.request));
-            run.summary.trigger = RunTrigger::Schedule {
-                scheduled_at: trigger.scheduled_at,
-            };
-            let _ = app.emit("project-schedule-activity", ());
-            let _ = crate::execute_run(
-                &directory,
-                &guard,
-                run,
-                Ok(&plan.request),
-                plan.locale,
-                |_, _| {},
-            )
-            .await;
-            remove_pending(
-                &app.state::<ProjectSchedules>(),
-                &directory,
-                &trigger.run_id,
-            )
-            .await;
-            let _ = app.emit("project-schedule-activity", ());
-        });
+        execution = Some(tokio::spawn(dispatch(
+            app.clone(),
+            directory.clone(),
+            queue,
+            trigger,
+            plan,
+        )));
     }
 }
 
-pub(crate) fn initialize(app: &AppHandle) -> Result<(), String> {
-    let directory = app
-        .path()
-        .app_data_dir()
-        .map_err(|error| error.to_string())?;
-    let state = app.state::<ProjectSchedules>();
-    match load_persisted(&directory) {
-        Ok(persisted) => {
-            let mut scheduler = state.inner.lock().map_err(|error| error.to_string())?;
-            scheduler.persisted = persisted;
-            scheduler.persistence_ready = true;
-            scheduler.persistence_error = None;
-            scheduler.persistence_dirty = false;
-            Ok(())
-        }
-        Err(error) => {
-            let message = error.to_string();
-            let mut scheduler = state.inner.lock().map_err(|error| error.to_string())?;
-            scheduler.persistence_ready = false;
-            scheduler.persistence_error = Some(message.clone());
-            Err(message)
-        }
-    }
-}
-
-async fn remove_pending(state: &ProjectSchedules, directory: &Path, run_id: &str) {
-    let removed = {
-        let mut scheduler = state.inner.lock().unwrap();
-        let length = scheduler.persisted.pending.len();
-        scheduler
-            .persisted
-            .pending
-            .retain(|trigger| trigger.run_id != run_id);
-        let removed = scheduler.persisted.pending.len() != length;
-        scheduler.persistence_dirty |= removed;
-        removed
-    };
-    if !removed {
+async fn dispatch(
+    app: AppHandle,
+    directory: PathBuf,
+    queue: ScheduleQueue,
+    trigger: ScheduledTrigger,
+    plan: ProjectScheduleSpec,
+) {
+    let schedules = app.state::<ProjectSchedules>();
+    if schedules.shutdown.is_cancelled() {
         return;
     }
-    match persist_current(state, directory).await {
-        Ok(persisted) => clear_dirty_if_unchanged(state, &persisted),
-        Err(error) => eprintln!("Could not save project schedule state: {error}"),
+    let service = app.state::<Service>();
+    let elixir_id = trigger.elixir_run_id();
+    if history::exists(&directory.join("runs"), &trigger.run_id)
+        || history::exists(&service.history_directory(), &elixir_id)
+    {
+        acknowledge(&queue, &directory, &trigger.run_id).await;
+        return;
+    }
+
+    let active = app.state::<ActiveWorkflow>();
+    if let ScheduleQueue::Elixir(backend) = &queue {
+        if plan.request.supports_elixir() {
+            let Some(guard) = active.try_start(&elixir_id) else {
+                return;
+            };
+            let identity = trigger.identity(elixir_id, &plan);
+            match backend
+                .start_run(&identity, &plan.request, plan.locale, trigger.source())
+                .await
+            {
+                Ok(run) => {
+                    acknowledge(&queue, &directory, &trigger.run_id).await;
+                    let _ = app.emit("project-schedule-activity", ());
+                    if run.summary.status == RunStatus::Running {
+                        crate::watch_elixir_run(backend, &guard).await;
+                    }
+                    drop(guard);
+                    let _ = app.emit("project-schedule-activity", ());
+                    return;
+                }
+                Err(error) if error.workflow_rejected() => {}
+                Err(error) => {
+                    let response_lost = matches!(&error, Error::RequestFailed);
+                    eprintln!(
+                        "Could not start a scheduled run: {}",
+                        error.message(Locale::En)
+                    );
+                    // The service may have accepted the run before the response was lost.
+                    if response_lost {
+                        crate::watch_elixir_run(backend, &guard).await;
+                        if history::exists(&service.history_directory(), &identity.id) {
+                            acknowledge(&queue, &directory, &trigger.run_id).await;
+                            let _ = app.emit("project-schedule-activity", ());
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    let Some(guard) = active.try_start(&trigger.run_id) else {
+        return;
+    };
+    if schedules.shutdown.is_cancelled() {
+        return;
+    }
+    let identity = trigger.identity(trigger.run_id.clone(), &plan);
+    let mut run = workflow::WorkflowRun::new(identity, Some(&plan.request));
+    run.summary.trigger = trigger.source();
+    let result = crate::execute_run(
+        &directory,
+        &guard,
+        run,
+        Ok(&plan.request),
+        plan.locale,
+        |_, node| {
+            if node.is_none() {
+                let _ = app.emit("project-schedule-activity", ());
+            }
+        },
+    )
+    .await;
+    match result {
+        Ok(result) => {
+            if let Some(error) = result.history_error {
+                eprintln!("Could not save scheduled run history: {error}");
+            }
+            acknowledge(&queue, &directory, &trigger.run_id).await;
+        }
+        Err(error) => eprintln!("Could not start the scheduled run: {error}"),
+    }
+    drop(guard);
+    let _ = app.emit("project-schedule-activity", ());
+}
+
+async fn acknowledge(queue: &ScheduleQueue, directory: &Path, id: &str) {
+    if let Err(error) = queue.acknowledge(directory, id).await {
+        eprintln!("Could not save the scheduled run checkpoint: {error}");
     }
 }
 
-async fn persist_current(
-    state: &ProjectSchedules,
+enum ScheduleQueue {
+    Elixir(Backend),
+    Desktop,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DailySchedule<'a> {
+    project_id: &'a str,
+    daily_at: &'a str,
+}
+
+impl ScheduleQueue {
+    async fn advance(
+        &self,
+        directory: &Path,
+        plans: &BTreeMap<String, ProjectScheduleSpec>,
+    ) -> Result<Option<ScheduledTrigger>, String> {
+        match self {
+            Self::Elixir(backend) => {
+                let schedules = plans
+                    .values()
+                    .map(|plan| DailySchedule {
+                        project_id: &plan.project_id,
+                        daily_at: &plan.daily_at,
+                    })
+                    .collect::<Vec<_>>();
+                let trigger: Option<ScheduledTrigger> = backend
+                    .request(
+                        Method::POST,
+                        "/v1/schedules/advance",
+                        Some(json!({ "schedules": schedules })),
+                    )
+                    .await
+                    .map_err(|error| error.message(Locale::En))?;
+                Ok(trigger)
+            }
+            Self::Desktop => {
+                let now = Local::now();
+                let daily_times = plans
+                    .iter()
+                    .map(|(id, plan)| {
+                        (
+                            id.clone(),
+                            parse_daily_time(&plan.daily_at).expect("validated schedule"),
+                        )
+                    })
+                    .collect::<BTreeMap<_, _>>();
+                update_persisted(directory, move |persisted| {
+                    persisted
+                        .pending
+                        .retain(|trigger| daily_times.contains_key(&trigger.project_id));
+                    for (id, time) in daily_times {
+                        if let Some((date, scheduled_at)) = due_occurrence(now, time) {
+                            enqueue_if_new(persisted, &id, &date, scheduled_at);
+                        }
+                    }
+                    persisted.pending.front().cloned()
+                })
+                .await
+            }
+        }
+    }
+
+    async fn acknowledge(&self, directory: &Path, id: &str) -> Result<(), String> {
+        match self {
+            Self::Elixir(backend) => backend
+                .request::<Value>(Method::POST, &format!("/v1/schedules/{id}/ack"), None)
+                .await
+                .map(|_| ())
+                .map_err(|error| error.message(Locale::En)),
+            Self::Desktop => {
+                let id = id.to_owned();
+                update_persisted(directory, move |persisted| {
+                    persisted.pending.retain(|trigger| trigger.run_id != id);
+                })
+                .await
+            }
+        }
+    }
+}
+
+async fn update_persisted<T: Send + 'static>(
     directory: &Path,
-) -> Result<PersistedScheduleState, String> {
-    let _write_lock = state.persistence_lock.lock().await;
-    let persisted = state
-        .inner
-        .lock()
-        .map_err(|error| error.to_string())?
-        .persisted
-        .clone();
+    update: impl FnOnce(&mut PersistedScheduleState) -> T + Send + 'static,
+) -> Result<T, String> {
     let directory = directory.to_owned();
-    let saved = persisted.clone();
-    tokio::task::spawn_blocking(move || save_persisted(&directory, &saved))
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())?;
-    Ok(persisted)
+    tokio::task::spawn_blocking(move || {
+        let _lock = workflow_library::lock(&directory)?;
+        let previous = load_persisted(&directory)?;
+        let mut persisted = previous.clone();
+        let result = update(&mut persisted);
+        if persisted != previous {
+            workflow_library::write_json(&directory, SCHEDULE_FILE, &persisted)?;
+        }
+        Ok::<_, io::Error>(result)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
 }
 
-fn clear_dirty_if_unchanged(state: &ProjectSchedules, saved: &PersistedScheduleState) {
-    let mut scheduler = state.inner.lock().unwrap();
-    if scheduler.persisted == *saved {
-        scheduler.persistence_dirty = false;
-    }
+pub(crate) fn has_pending_run(directory: &Path, run_id: &str) -> bool {
+    load_persisted(directory).is_ok_and(|state| {
+        state
+            .pending
+            .iter()
+            .any(|trigger| trigger.run_id == run_id || trigger.elixir_run_id() == run_id)
+    })
 }
 
 fn parse_daily_time(value: &str) -> Result<NaiveTime, chrono::ParseError> {
@@ -393,18 +508,12 @@ fn scheduled_run_id(project_id: &str, date: &str) -> String {
 }
 
 fn load_persisted(directory: &Path) -> io::Result<PersistedScheduleState> {
-    let _lock = workflow_library::lock(directory)?;
     match File::open(directory.join(SCHEDULE_FILE)) {
         Ok(file) => serde_json::from_reader(file)
             .map_err(|error| io::Error::new(ErrorKind::InvalidData, error)),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(PersistedScheduleState::default()),
         Err(error) => Err(error),
     }
-}
-
-fn save_persisted(directory: &Path, persisted: &PersistedScheduleState) -> io::Result<()> {
-    let _lock = workflow_library::lock(directory)?;
-    workflow_library::write_json(directory, SCHEDULE_FILE, persisted)
 }
 
 #[cfg(test)]

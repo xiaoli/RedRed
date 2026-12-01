@@ -15,7 +15,8 @@ use tokio_util::sync::CancellationToken;
 
 const MAX_PARALLEL_NODES: usize = 4;
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WorkflowRequest {
     pub(crate) nodes: Vec<Node>,
     pub(crate) edges: Vec<Edge>,
@@ -29,14 +30,25 @@ pub struct WorkflowRequest {
     pub(crate) project_id: Option<String>,
 }
 
-#[derive(Clone, Deserialize)]
+impl WorkflowRequest {
+    pub(crate) fn supports_elixir(&self) -> bool {
+        self.nodes.iter().all(|node| match &node.kind {
+            NodeKind::Agent { config, .. } => {
+                config.plugin_ids.is_empty() && config.knowledge_ids.is_empty()
+            }
+            _ => true,
+        })
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Node {
     id: String,
     #[serde(flatten)]
     kind: NodeKind,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "type", content = "data", rename_all = "lowercase")]
 pub(crate) enum NodeKind {
     Agent {
@@ -78,7 +90,7 @@ impl Node {
     }
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Edge {
     source: String,

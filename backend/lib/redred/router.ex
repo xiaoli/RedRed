@@ -42,13 +42,25 @@ defmodule RedRed.Router do
   end
 
   post "/v1/runs" do
-    case RedRed.Workflow.prepare(conn.body_params) do
-      {:ok, snapshot, plan, locale} ->
-        respond(conn, RedRed.Runs.start(snapshot, plan, locale), 202)
+    start_run(conn)
+  end
 
-      :error ->
-        respond(conn, {:error, :invalid_workflow})
+  post "/v1/scheduled-runs" do
+    case conn.body_params do
+      %{"scheduledAt" => time} when is_integer(time) and time >= 0 ->
+        start_run(conn, %{"type" => "schedule", "scheduledAt" => time})
+
+      _ ->
+        respond(conn, {:error, :invalid_schedules})
     end
+  end
+
+  post "/v1/schedules/advance" do
+    respond(conn, RedRed.Schedules.advance(conn.body_params["schedules"]))
+  end
+
+  post "/v1/schedules/:id/ack" do
+    respond(conn, RedRed.Schedules.acknowledge(id))
   end
 
   get "/v1/runs" do
@@ -71,6 +83,16 @@ defmodule RedRed.Router do
     respond(conn, {:error, :not_found})
   end
 
+  defp start_run(conn, trigger \\ %{"type" => "manual"}) do
+    case RedRed.Workflow.prepare(conn.body_params, trigger) do
+      {:ok, snapshot, plan, locale} ->
+        respond(conn, RedRed.Runs.start(snapshot, plan, locale), 202)
+
+      :error ->
+        respond(conn, {:error, :invalid_workflow})
+    end
+  end
+
   defp respond(conn, result, success_status \\ 200)
   defp respond(conn, {:ok, body}, status), do: reply(conn, status, body)
   defp respond(conn, {:error, :not_found}, _status), do: reply(conn, 404, %{error: "notFound"})
@@ -78,6 +100,9 @@ defmodule RedRed.Router do
 
   defp respond(conn, {:error, :invalid_workflow}, _status),
     do: reply(conn, 422, %{error: "invalidWorkflow"})
+
+  defp respond(conn, {:error, :invalid_schedules}, _status),
+    do: reply(conn, 422, %{error: "invalidSchedules"})
 
   defp respond(conn, {:error, :storage}, _status), do: reply(conn, 500, %{error: "storage"})
 

@@ -1,8 +1,13 @@
-use crate::{history, locale::Locale};
+use crate::{
+    history,
+    locale::Locale,
+    project_schedule::SCHEDULE_FILE,
+    workflow::{RunIdentity, RunTrigger, WorkflowRun},
+};
 use hmac::{Hmac, Mac};
-use reqwest::{redirect::Policy, Client, Method};
-use serde::{de::DeserializeOwned, Deserialize};
-use serde_json::Value;
+use reqwest::{redirect::Policy, Client, Method, StatusCode};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde_json::{json, Value};
 use sha2::Sha256;
 use std::{
     fs::{self, OpenOptions},
@@ -41,6 +46,13 @@ pub(crate) enum Error {
 }
 
 impl Error {
+    pub(crate) fn workflow_rejected(&self) -> bool {
+        matches!(self, Self::Response(value) if matches!(
+            value["error"].as_str(),
+            Some("unsupportedWorkflow" | "invalidWorkflow" | "requestTooLarge")
+        ))
+    }
+
     pub(crate) fn message(self, locale: Locale) -> String {
         let name = match &self {
             Self::Response(value) => value.get("error").and_then(Value::as_str),
@@ -52,6 +64,7 @@ impl Error {
                     Some("notFound") => "The run record could not be found.",
                     Some("running") => "Wait for the run to finish before deleting it.",
                     Some("unsupportedWorkflow" | "invalidWorkflow") => "The background service could not run this workflow. Check the node connections and that the service is up to date.",
+                    Some("requestTooLarge") => "This workflow exceeds the background service’s request size limit.",
                     Some("storage") => "The background service could not read or save the run.",
                     _ => "The RedRed backend is unavailable. Reopen RedRed and try again.",
                 },
@@ -59,6 +72,7 @@ impl Error {
                     Some("notFound") => "找不到运行记录。",
                     Some("running") => "运行结束后才能删除记录。",
                     Some("unsupportedWorkflow" | "invalidWorkflow") => "后台服务无法执行这个工作流。请检查节点连线，并确认后台服务版本已更新。",
+                    Some("requestTooLarge") => "此工作流超过后台服务的请求大小上限。",
                     Some("storage") => "后台服务无法读取或保存运行记录。",
                     _ => "RedRed 后台暂不可用。请重新打开 RedRed 后重试。",
                 },
@@ -93,7 +107,7 @@ impl Service {
         };
 
         let directory = app_data.join("elixir-desktop");
-        let child = match launch(launcher, &directory) {
+        let child = match launch(launcher, &directory, &app_data.join(SCHEDULE_FILE)) {
             Ok(child) => Some(child),
             Err(error) => {
                 eprintln!("Could not start the RedRed backend: {error}");
@@ -111,6 +125,29 @@ impl Service {
 
     pub(crate) fn history_directory(&self) -> PathBuf {
         self.directory.join("runs")
+    }
+
+    pub(crate) async fn schedule_backend(&self) -> Result<Option<Backend>, Error> {
+        let Some(managed) = &self.managed else {
+            return Ok(None);
+        };
+        if let Some(backend) = self.discover().await? {
+            return Ok(Some(backend));
+        }
+        if managed.running_pid().is_some() {
+            return Err(Error::Unavailable);
+        }
+
+        // A backend from a previous desktop process can still be handling its last request.
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(self.directory.join("backend.log"))
+        {
+            Ok(log) => log.try_lock().map(|_| None).map_err(|_| Error::Unavailable),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(Error::Unavailable),
+        }
     }
 
     pub(crate) async fn discover(&self) -> Result<Option<Backend>, Error> {
@@ -173,7 +210,7 @@ impl Managed {
     }
 }
 
-fn launch(launcher: &Path, directory: &Path) -> io::Result<Child> {
+fn launch(launcher: &Path, directory: &Path, schedule_file: &Path) -> io::Result<Child> {
     fs::create_dir_all(directory)?;
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
@@ -192,6 +229,7 @@ fn launch(launcher: &Path, directory: &Path) -> io::Result<Child> {
         .arg("start")
         .current_dir(directory)
         .env("REDRED_BACKEND_DIR", directory)
+        .env("REDRED_SCHEDULE_FILE", schedule_file)
         .env("REDRED_BACKEND_MANAGED", "1")
         .env("REDRED_BACKEND_PORT", "0")
         .env("RELEASE_DISTRIBUTION", "none")
@@ -247,8 +285,29 @@ impl Backend {
         if response.status().is_success() {
             return response.json().await.map_err(|_| Error::RequestFailed);
         }
+        if response.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            return Err(Error::Response(json!({ "error": "requestTooLarge" })));
+        }
         let value = response.json().await.map_err(|_| Error::RequestFailed)?;
         Err(Error::Response(value))
+    }
+
+    pub(crate) async fn start_run(
+        &self,
+        run: &RunIdentity,
+        request: &impl Serialize,
+        locale: Locale,
+        trigger: RunTrigger,
+    ) -> Result<WorkflowRun, Error> {
+        let mut payload = json!({ "run": run, "request": request, "locale": locale });
+        let path = match trigger {
+            RunTrigger::Manual => "/v1/runs",
+            RunTrigger::Schedule { scheduled_at } => {
+                payload["scheduledAt"] = json!(scheduled_at);
+                "/v1/scheduled-runs"
+            }
+        };
+        self.request(Method::POST, path, Some(payload)).await
     }
 
     async fn verify(&self, client: &Client, origin: &str) -> Result<(), Error> {

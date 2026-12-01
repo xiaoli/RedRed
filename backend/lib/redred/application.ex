@@ -27,7 +27,9 @@ defmodule RedRed.Application do
     children = [
       http,
       {Task.Supervisor, name: RedRed.RunTasks},
-      {RedRed.Runs, Path.join(directory, "runs")}
+      {RedRed.Runs, Path.join(directory, "runs")},
+      {RedRed.Schedules,
+       System.get_env("REDRED_SCHEDULE_FILE") || Path.join(directory, "project-schedules.json")}
     ]
 
     # A new listener may get a different port. Exit on failure so the published

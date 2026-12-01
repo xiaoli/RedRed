@@ -79,6 +79,28 @@ defmodule RedRed.BackgroundRunTest do
     assert Enum.map(nodes, & &1["status"]) == ["completed", "cancelled", "cancelled"]
   end
 
+  @tag :tmp_dir
+  test "a scheduled run records its planned trigger time", %{tmp_dir: directory} do
+    start_supervised!({Task.Supervisor, name: RedRed.RunTasks})
+    start_supervised!({RedRed.Runs, directory})
+    model = serve({ModelFixture, self()})
+    server = serve({RedRed.Router, "test-token"})
+    scheduled_at = System.system_time(:millisecond) - 60_000
+    payload = workflow(model, "run-elixir-00000000000000000000000000000006")
+
+    assert %{status: 202, body: %{"id" => id}} =
+             request(server, :post, "/v1/scheduled-runs",
+               json: Map.put(payload, :scheduledAt, scheduled_at)
+             )
+
+    assert_receive {:model_request, fixture, _}, 1_000
+    send(fixture, :reply)
+
+    run = terminal_snapshot(server, id)
+    assert run["status"] == "completed"
+    assert run["trigger"] == %{"type" => "schedule", "scheduledAt" => scheduled_at}
+  end
+
   for has_actions <- [true, false] do
     @tag :tmp_dir
     test "meeting example completes with has_action_items=#{has_actions}", %{tmp_dir: directory} do

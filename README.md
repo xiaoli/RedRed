@@ -31,12 +31,12 @@ RedRed 默认使用英文。通过顶部工具栏的语言菜单即可切换为�
 - **Project knowledge** 是保存在本机的 UTF-8 文本资料。用户明确决定 Agent 可以读取哪些属于当前项目或已共享到当前项目的资料。知识资料在运行时随任务内容发送给模型服务。
 - **Plugin** 是从目录安装的扩展包，可以包含 `SKILL.md` 技能和 MCP 连接。技能提供工作说明，MCP 连接把服务器上的可调用工具提供给 Agent。 [插件设计与格式](docs/AGENT_PLUGINS_DESIGN.md)
 
-从画布手动运行项目时，RedRed 优先使用 Elixir 后台执行工作流交接、并行分支和优先级调度。使用插件或知识资料的项目和每日定时任务由桌面执行器运行。
+macOS 安装包内的 Elixir 后台负责计算每日触发时间和保存待运行任务。RedRed 优先使用 Elixir 执行手动和定时项目，支持工作流交接、并行分支和优先级调度。桌面应用协调手动和定时运行，并执行使用插件或知识资料的项目。
 
 工作流可以导入和导出为 JSON。导入会添加到当前项目，或添加到默认的「我的工作流」。导出文件包含节点、工作流内部连线、输出 Schema、模型引用和插件 ID。项目归属、交接连线和视角保存在本机工作区。模型凭据与 MCP 配置存放在当前安装的应用中。运行时，RedRed 会把输入和输出 Schema 发给所选模型，并按工具调用把参数发给对应的 MCP 服务器。
 
 ## 参与开发
 
-界面使用 React、TypeScript 和 React Flow，桌面应用使用 Tauri 与 Rust。独立的 Elixir 服务可执行「文本摘要」「会议纪要整理」示例及从画布手动发起的项目运行。参见 [后台试跑指南](RUN_LOCALLY.md#试跑-elixir-后台)、[贡献指南](CONTRIBUTING.md) 和 [路线图](TODO.md)。
+界面使用 React、TypeScript 和 React Flow，桌面应用使用 Tauri 与 Rust。Elixir 后台可执行「文本摘要」「会议纪要整理」示例、项目运行和项目每日计划。参见 [后台试跑指南](RUN_LOCALLY.md#试跑-elixir-后台)、[贡献指南](CONTRIBUTING.md) 和 [路线图](TODO.md)。
 
 RedRed 采用 [MIT 许可证](LICENSE)。React Flow 的致谢和许可见 [第三方声明](THIRD_PARTY_NOTICES.txt)，应用内也可在「系统设置 → 关于」查看。

@@ -92,7 +92,7 @@ impl From<reqwest::Error> for ModelConnectionError {
     }
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentConfig {
     #[serde(flatten)]
@@ -100,7 +100,9 @@ pub struct AgentConfig {
     #[serde(default)]
     role: String,
     system_prompt: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<String>,
     output_schema: Option<Value>,
     #[serde(default)]

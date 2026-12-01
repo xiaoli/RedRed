@@ -16,7 +16,7 @@ function agentConfig(data: AgentNodeData, allowUnavailableModel = false) {
   const model = modelInfo?.model;
   const reasoning = data.reasoningParams;
   return {
-    modelId: model?.id ?? data.modelId,
+    modelId: model?.id ?? '',
     role: data.role,
     systemPrompt: data.systemPrompt,
     outputSchema: data.outputSchema,

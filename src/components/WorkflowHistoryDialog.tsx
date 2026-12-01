@@ -25,17 +25,19 @@ function RunDetail({ id, liveRun }: { id: string; liveRun: WorkflowRun | null })
     let current = true;
     let timer: number | undefined;
     async function read() {
+      let stillRunning = false;
       try {
         const result = await getWorkflowRun(id);
         if (!current) return;
         setSaved(result);
         setError(null);
-        if (result.status !== 'running') return;
+        stillRunning = result.status === 'running';
       } catch (problem) {
         if (!current) return;
         setError(asError(problem));
+        stillRunning = isElixirRunId(id);
       }
-      if (isElixirRunId(id)) timer = window.setTimeout(() => void read(), 750);
+      if (stillRunning) timer = window.setTimeout(() => void read(), 750);
     }
     void read();
     return () => {
@@ -112,7 +114,7 @@ export function WorkflowHistoryDialog({ liveRun, onClose }: { liveRun: WorkflowR
         if (!current) return;
         setListError(null);
         setHistory(result);
-        if (!result.backgroundUnavailable && !result.runs.some((run) => isElixirRunId(run.id) && run.status === 'running')) return;
+        if (!result.backgroundUnavailable && !result.runs.some((run) => run.status === 'running')) return;
       } catch (problem) {
         if (!current) return;
         setListError(asError(problem));
@@ -132,7 +134,7 @@ export function WorkflowHistoryDialog({ liveRun, onClose }: { liveRun: WorkflowR
   const selectedLiveRun = liveRun?.id === id ? liveRun : null;
   const running = (selectedLiveRun?.status ?? selected?.status) === 'running';
 
-  async function cancelBackground() {
+  async function cancelRun() {
     if (!id || !running || cancelling) return;
     setCancelling(true);
     setCancelError(null);
@@ -221,9 +223,9 @@ export function WorkflowHistoryDialog({ liveRun, onClose }: { liveRun: WorkflowR
               <div className="min-h-0 flex-1 overflow-y-auto p-5">
                 {id && <RunDetail key={id} id={id} liveRun={selectedLiveRun} />}
               </div>
-              {id && running && isElixirRunId(id) && (
+              {id && running && (
                 <footer className="flex justify-end border-t border-slate-200 px-5 py-3">
-                  <button type="button" onClick={() => void cancelBackground()} disabled={cancelling} className="flex items-center gap-1.5 text-sm text-slate-700 hover:text-slate-900 disabled:opacity-50">
+                  <button type="button" onClick={() => void cancelRun()} disabled={cancelling} className="flex items-center gap-1.5 text-sm text-slate-700 hover:text-slate-900 disabled:opacity-50">
                     <Square aria-hidden="true" className="h-4 w-4" /> {cancelling ? messages.run.cancelling : messages.run.cancel}
                   </button>
                 </footer>
