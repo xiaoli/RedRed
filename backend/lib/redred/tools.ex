@@ -29,11 +29,10 @@ defmodule RedRed.Tools do
   def valid_connection?(%{"name" => name, "url" => url, "headers" => headers})
       when is_binary(name) and is_binary(url) and is_map(headers) do
     with true <- name != "",
-         {:ok, %URI{scheme: scheme, host: host, port: port, userinfo: nil, fragment: nil} = uri} <-
+         {:ok, %URI{scheme: scheme, host: host, port: port, userinfo: nil, fragment: nil}} <-
            URI.new(url),
          true <- is_binary(host) and host != "" and port in 1..65_535,
          true <- scheme == "https" or (scheme == "http" and loopback?(host)),
-         true <- exact_endpoint?(uri),
          true <- Enum.all?(headers, &valid_header?/1) do
       names = Enum.map(Map.keys(headers), &String.downcase/1)
       length(Enum.uniq(names)) == length(names)
@@ -177,13 +176,6 @@ defmodule RedRed.Tools do
       max_response_bytes: @max_response_bytes,
       max_stream_buffer_bytes: @max_response_bytes
     )
-  end
-
-  # ExMCP strips trailing slashes from its endpoint option. Keep those URLs on
-  # the desktop executor so the request still reaches the configured endpoint.
-  defp exact_endpoint?(uri) do
-    target = endpoint(uri)
-    target == "/" or not String.ends_with?(target, "/")
   end
 
   defp endpoint(uri), do: URI.to_string(%URI{path: uri.path || "/", query: uri.query})

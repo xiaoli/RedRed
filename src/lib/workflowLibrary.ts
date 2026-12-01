@@ -24,7 +24,7 @@ function readFromBrowser(): WorkflowLibrary {
 }
 
 export async function readWorkflowLibrary(): Promise<WorkflowLibrary> {
-  const library = isTauri() ? await invoke<WorkflowLibrary>('load_workflow_library') : readFromBrowser();
+  const library = isTauri() ? await invoke<WorkflowLibrary>('load_workflow_library', { locale: getLocale() }) : readFromBrowser();
   if (!Number.isSafeInteger(library.revision) || library.revision < 0 || !Array.isArray(library.workflows)) {
     throw new LocalizedError(({ file }) => file.invalidLibrary);
   }

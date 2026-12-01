@@ -1,8 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { isTauri } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
 import { Square, Trash2, X } from 'lucide-react';
-import { cancelWorkflow, deleteWorkflowRun, getWorkflowRun, isElixirRunId, listWorkflowRuns } from '../lib/api';
+import { cancelWorkflow, deleteWorkflowRun, getWorkflowRun, listWorkflowRuns } from '../lib/api';
 import { asError, errorText, useLocaleStore, useMessages, type Locale } from '../lib/i18n';
 import type { WorkflowRun, WorkflowRunHistory } from '../types';
 import { LanguageSelect } from './LanguageSelect';
@@ -25,19 +23,17 @@ function RunDetail({ id, liveRun }: { id: string; liveRun: WorkflowRun | null })
     let current = true;
     let timer: number | undefined;
     async function read() {
-      let stillRunning = false;
       try {
         const result = await getWorkflowRun(id);
         if (!current) return;
         setSaved(result);
         setError(null);
-        stillRunning = result.status === 'running';
+        if (result.status !== 'running') return;
       } catch (problem) {
         if (!current) return;
         setError(asError(problem));
-        stillRunning = isElixirRunId(id);
       }
-      if (stillRunning) timer = window.setTimeout(() => void read(), 750);
+      timer = window.setTimeout(() => void read(), 750);
     }
     void read();
     return () => {
@@ -91,36 +87,22 @@ export function WorkflowHistoryDialog({ liveRun, onClose }: { liveRun: WorkflowR
   }, []);
 
   useEffect(() => {
-    if (!isTauri()) return;
-    let disposed = false;
-    let unlisten: (() => void) | undefined;
-    void listen('project-schedule-activity', () => setRefreshKey((value) => value + 1)).then((stop) => {
-      if (disposed) stop();
-      else unlisten = stop;
-    });
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
-  }, []);
-
-  useEffect(() => {
     if (deleting) return;
     let current = true;
     let timer: number | undefined;
     async function read() {
+      let delay = 3_000;
       try {
         const result = await listWorkflowRuns();
         if (!current) return;
         setListError(null);
         setHistory(result);
-        if (!result.backgroundUnavailable && !result.runs.some((run) => run.status === 'running')) return;
+        if (result.runs.some((run) => run.status === 'running')) delay = 750;
       } catch (problem) {
         if (!current) return;
         setListError(asError(problem));
-        return;
       }
-      timer = window.setTimeout(() => void read(), 750);
+      timer = window.setTimeout(() => void read(), delay);
     }
     void read();
     return () => {
@@ -184,9 +166,6 @@ export function WorkflowHistoryDialog({ liveRun, onClose }: { liveRun: WorkflowR
         {(listError || deleteError || cancelError) && <p role="alert" className="break-words px-5 py-4 text-sm text-red-800">
           {listError ? text.listError(errorText(listError, messages)) : deleteError ? text.deleteError(errorText(deleteError, messages)) : cancelError && messages.run.cancelError(errorText(cancelError, messages))}
         </p>}
-        {history?.backgroundUnavailable && (
-          <p role="status" className="border-b border-amber-100 bg-amber-50 px-5 py-2 text-sm text-amber-900">{text.backgroundUnavailable}</p>
-        )}
         {!history && !listError && <p role="status" className="px-5 py-4 text-sm text-slate-600">{text.loading}</p>}
         {!!history?.unreadable && (
           <p role="status" className="border-b border-amber-100 bg-amber-50 px-5 py-2 text-sm text-amber-900">

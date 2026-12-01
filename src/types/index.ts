@@ -203,14 +203,4 @@ export interface WorkflowRun extends WorkflowRunSummary {
 export interface WorkflowRunHistory {
   runs: WorkflowRunSummary[];
   unreadable: number;
-  backgroundUnavailable?: boolean;
-}
-
-export type WorkflowProgress =
-  | { type: 'started'; runId: string; startedAt: number }
-  | { type: 'node'; runId: string; node: WorkflowNodeRun };
-
-export interface WorkflowExecution {
-  run: WorkflowRun;
-  historyError: string | null;
 }

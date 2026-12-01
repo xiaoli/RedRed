@@ -30,7 +30,6 @@ const examples: Record<Locale, Workflow[]> = {
 export const meetingExampleId = notes.id;
 export const defaultExampleId = meetingExampleId;
 export const codeReviewExampleId = review.id;
-export const quickSummaryExampleId = summary.id;
 
 export function getWorkflowExamples(locale: Locale) {
   return examples[locale];

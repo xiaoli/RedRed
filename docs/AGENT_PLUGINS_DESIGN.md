@@ -51,11 +51,11 @@ code-review/
 
 ## Agent 运行
 
-1. 桌面应用在运行开始时按节点的 `pluginIds` 读取已安装插件。旧节点缺省使用空列表。缺少插件时，应用会在模型请求发出前结束本次运行，并在历史中显示相关 ID。
+1. Elixir 后台在运行开始时按节点的 `pluginIds` 读取已安装插件，并按项目授权读取节点所选的知识资料。缺少插件时，应用会在模型请求发出前结束本次运行，并在历史中显示相关 ID。
 2. Elixir 将已启用插件的技能说明加入相应 Agent 的模型上下文。它通过 `tools/list` 读取该 Agent 可用的工具，并为同名工具分配各自的模型调用名。 [MCP 工具规范](https://modelcontextprotocol.io/specification/2026-07-28/server/tools)
 3. Agent 先校验一批调用的 ID、工具名称和参数，整批通过后才向对应的 MCP 服务器发出 `tools/call`。工具结果按调用 ID 回传给模型。完成后的节点记录显示技能和工具名称。 [Chat Completions 工具调用](https://cookbook.openai.com/examples/how_to_call_functions_with_chat_models)
 
-单节点试跑、手动工作流、手动项目和 macOS 定时项目优先由 Elixir 执行。Elixir 读取 Streamable HTTP 的 JSON 和事件流响应，也可续接旧版 Streamable HTTP 的 GET 事件流。源码版的每日计划，以及请求目标以斜杠结尾的非根 MCP 地址，目前走桌面执行器。
+单节点试跑、手动工作流和定时项目都由 Elixir 执行。Elixir 读取 Streamable HTTP 的 JSON 和事件流响应，也可续接旧版 Streamable HTTP 的 GET 事件流。构建时对锁定的 ExMCP 1.8.1 应用一处兼容修复，保留连接地址路径及查询字符串末尾的斜杠。
 
 工作流先检查连线和环路，再按依赖关系执行节点。单个上游的输出直接传给下游，多个上游的输出按连线顺序附上节点名称后合并。运行失败时会保留已完成节点的结果。
 

@@ -4,22 +4,22 @@
 
 - Node.js 22.12 或以上版本及 npm。
 - Rust 1.90 或以上版本。
+- Elixir 1.18 或以上版本，以及与其配套的 Erlang/OTP。
 - 对应平台的 Tauri 开发依赖。macOS 需要 Xcode 命令行工具，Windows 和 Linux 按官方指南安装编译及 WebView 依赖。 [Tauri 前置要求](https://tauri.app/start/prerequisites/)
 
-从仓库根目录运行。
+在仓库根目录安装界面依赖。
 
 ```sh
 npm ci
-npm run tauri:dev
 ```
 
 `npm run dev` 可以预览界面。文件选择、插件管理和 Agent 运行需要通过 Tauri 启动。
 
-## 试跑 Elixir 后台
+## 启动 Elixir 和桌面开发版
 
 macOS 安装包打开后会自动启动内置的 Elixir 后台。关闭主窗口或退出 RedRed 会停止执行中的工作流。重新打开后，已保存的结果仍可查看，未完成的运行显示为「已中断」。
 
-使用源码开发时，可以单独调试后台。安装 Elixir 1.18 或以上版本和配套的 Erlang/OTP。在仓库根目录打开两个终端，在第一个终端启动开发后台。
+从源码开发时，在仓库根目录打开两个终端，在第一个终端启动开发后台。
 
 ```sh
 cd backend
@@ -29,17 +29,15 @@ mix deps.get
 mix run --no-halt
 ```
 
-第二个终端运行 `npm run tauri:dev`。在「系统设置 → 模型提供商」配置兼容 Chat Completions 的模型并测试连接。后台服务运行时会处理连接测试。
+在第二个终端运行 `npm run tauri:dev`。桌面开发版通过本机连接将工作区加载、模型连接测试和工作流运行交给 Elixir。可在「系统设置 → 模型提供商」配置并测试兼容 Chat Completions 的模型。
 
 打开「Playground → 会议纪要整理」或「Playground → 文本摘要」，选好模型后开始运行。通过「运行历史」查看进度和结果，或取消正在进行的运行。开发后台使用应用数据目录下的 `elixir`，安装包使用 `elixir-desktop`。用终端停止单独启动的开发后台。
 
-「会议纪要整理」优先由 Elixir 执行。开发后台未启动时，源码版可用桌面执行器试跑该示例。
+选中画布上的 Agent，在工具栏点击「测试节点」并输入测试消息。试跑和工作流共用 Elixir 的插件、知识资料、工具调用及 JSON 校验逻辑。试跑结果显示在当前弹窗。
 
-选中画布上的 Agent，在工具栏点击「测试节点」并输入测试消息。试跑和工作流共用 Elixir 的插件、知识资料、工具调用及 JSON 校验逻辑。试跑结果只显示在当前弹窗。开发后台不可用时，桌面执行器可接手试跑。
+开发时可为后台单独设置 `REDRED_BACKEND_DIR`，两个终端应使用相同的值。可在后台终端设置 `REDRED_WORKSPACE_DIR`，为测试隔离工作区、定时队列和插件数据。服务默认监听本机的 17543 端口，可在启动后台时指定 `REDRED_BACKEND_PORT`。
 
-开发时可为后台单独设置 `REDRED_BACKEND_DIR`，两个终端应使用相同的值。服务默认监听本机的 17543 端口，若端口被占用，可在启动后台时指定 `REDRED_BACKEND_PORT`。
-
-在 `backend` 目录运行 `mix test`。测试使用本机模拟的模型和 MCP 服务，验证单节点试跑、工作流分支、JSON 校验、插件技能、工具发现、参数校验、流式响应及取消。模拟服务允许匿名访问，API 密钥留空即可。
+在 `backend` 目录运行 `mix test`。测试使用本机模拟的模型和 MCP 服务，覆盖单节点试跑、工作流分支、JSON 校验、插件与知识资料、事件流续接和定时运行。模拟服务允许匿名访问，API 密钥留空即可。
 
 已构建 Elixir release 时，也可以在 `backend` 目录运行 `RELEASE_DISTRIBUTION=none _build/prod/rel/redred/bin/redred start`。该构建自带 Erlang 运行时。开发者可用 `MIX_ENV=prod mix release` 生成这份构建。
 
@@ -61,7 +59,7 @@ mix run --no-halt
 2. 在「系统设置 → 模型提供商」配置兼容 OpenAI 接口的模型。示例默认使用 `openai/gpt-4.1-mini`，也可以在运行面板的「试跑模型」里选择其他已配置的模型。
 3. 点击「运行」，在右侧面板查看或修改示例源码，再点击「开始运行」。「代码重构员」同时接收源码和审查意见，「审查报告」显示最终文本。展开各节点可以查看中间结果。
 
-示例优先由 Elixir 执行。在运行结果中展开「代码审查员」，可查看已加载的技能名称。
+在运行结果中展开「代码审查员」，可查看 Elixir 加载的技能名称。
 
 ## 用本地文件生成会议纪要
 
@@ -98,7 +96,7 @@ mix run --no-halt
 2. 在项目面板设置「就绪任务顺序」。选择「按优先级」后，从工作流属性面板设置各自的优先级。同级任务仍按就绪顺序排队。每次运行最多并行执行四个就绪节点。
 3. 选中项目并点击「运行项目」。运行面板显示需要手动填写的输入，已连接的输入接收上游产出。也可以选中任意工作流并单独运行它。
 
-手动运行工作流和项目优先使用 Elixir，支持知识资料、技能和 MCP 工具。macOS 安装包的每日计划也走同一套执行流程。源码开发版的每日计划由桌面执行器运行。 [插件运行方式](docs/AGENT_PLUGINS_DESIGN.md#agent-运行)
+手动运行和每日计划共用 Elixir 的执行队列，支持知识资料、技能和 MCP 工具。 [插件运行方式](docs/AGENT_PLUGINS_DESIGN.md#agent-运行)
 
 ## 项目知识库
 
@@ -134,15 +132,12 @@ mix run --no-halt
 
 ## 构建
 
-```sh
-npm run build
-npm run tauri:build
-```
-
-macOS 的 `.app` 和 `.dmg` 内含 Elixir 和 Erlang/OTP。构建时需要 Elixir 1.18 或以上版本，以及与目标架构一致、可独立运行的 Erlang/OTP。可使用 macOS 15 及以上版本适用的 Erlang Ecosystem Foundation 预编译包，并在构建终端将它和 Elixir 加入 PATH。构建会检查运行时二进制的架构及系统库依赖。 [Erlang/OTP 预编译包](https://github.com/erlef/otp_builds)
-
-在 macOS 上可用下列命令生成本机验证用的应用和安装镜像。默认使用临时签名，供本机验证。
+macOS 桌面安装包内置 Elixir 后台。Windows 和 Linux 当前使用上文的源码开发方式，安装包集成留待后续。
 
 ```sh
 npm run tauri:build -- --bundles app,dmg
 ```
+
+macOS 的 `.app` 和 `.dmg` 内含 Elixir 和 Erlang/OTP。构建时需要 Elixir 1.18 或以上版本，以及与目标架构一致、可独立运行的 Erlang/OTP。可使用 macOS 15 及以上版本适用的 Erlang Ecosystem Foundation 预编译包，并在构建终端将它和 Elixir 加入 PATH。构建会检查运行时二进制的架构及系统库依赖。 [Erlang/OTP 预编译包](https://github.com/erlef/otp_builds)
+
+macOS 构建默认使用临时签名，供本机验证。

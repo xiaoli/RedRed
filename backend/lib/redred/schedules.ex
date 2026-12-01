@@ -1,31 +1,151 @@
 defmodule RedRed.Schedules do
   use GenServer
-  alias RedRed.Runs
+  alias RedRed.{Runs, Workflow}
+
+  @interval_ms 15_000
 
   def start_link(path), do: GenServer.start_link(__MODULE__, path, name: __MODULE__)
-  def advance(plans), do: GenServer.call(__MODULE__, {:advance, plans})
-  def acknowledge(id), do: GenServer.call(__MODULE__, {:acknowledge, id})
+  def delete_run(id), do: GenServer.call(__MODULE__, {:delete_run, id}, 35_000)
+
+  def sync(plans, session, revision),
+    do: GenServer.call(__MODULE__, {:sync, plans, session, revision}, 35_000)
 
   @impl true
-  def init(path), do: {:ok, path}
-
-  @impl true
-  def handle_call({:advance, plans}, _from, path) do
-    result =
-      with {:ok, daily_times} <- parse_plans(plans) do
-        update_queue(path, &enqueue_due(&1, daily_times, System.system_time(:millisecond)))
-      end
-
-    {:reply, result, path}
+  def init(path) do
+    {:ok, %{path: path, plans: %{}, session: nil, revision: nil, timer: nil}}
   end
 
-  def handle_call({:acknowledge, id}, _from, path) do
+  @impl true
+  def handle_call({:delete_run, id}, _from, state) do
+    # Keep the run record available for deduplication until the queue acknowledges it.
     result =
-      update_queue(path, fn state ->
-        Map.update!(state, "pending", &Enum.reject(&1, fn trigger -> trigger["runId"] == id end))
-      end)
+      case Runs.get(id) do
+        {:ok, %{"trigger" => %{"type" => "schedule"}, "status" => status}}
+        when status != "running" ->
+          with :ok <- ack(state.path, occurrence_id(id)), do: Runs.delete(id)
 
-    {:reply, result, path}
+        {:ok, _} ->
+          Runs.delete(id)
+
+        error ->
+          error
+      end
+
+    {:reply, result, state}
+  end
+
+  def handle_call({:sync, plans, session, revision}, _from, state)
+      when is_binary(session) and is_integer(revision) and revision >= 0 do
+    cond do
+      session == state.session and revision <= state.revision ->
+        {:reply, {:ok, %{}}, state}
+
+      true ->
+        with {:ok, times} <- parse_plans(plans),
+             true <- Enum.all?(plans, &valid_plan?/1),
+             {:ok, _} <- read_queue(state.path) do
+          plans =
+            Map.new(
+              plans,
+              &{&1["projectId"], Map.put(&1, "time", Map.fetch!(times, &1["projectId"]))}
+            )
+
+          state = %{state | plans: plans, session: session, revision: revision}
+          {:reply, {:ok, %{}}, schedule_tick(state, 0)}
+        else
+          false -> {:reply, {:error, :invalid_schedules}, state}
+          error -> {:reply, error, state}
+        end
+    end
+  end
+
+  def handle_call({:sync, _, _, _}, _from, state),
+    do: {:reply, {:error, :invalid_schedules}, state}
+
+  @impl true
+  def handle_info({:timeout, timer, :schedule_tick}, %{timer: timer} = state) do
+    process_due(state)
+    {:noreply, schedule_tick(%{state | timer: nil}, @interval_ms)}
+  end
+
+  def handle_info({:timeout, _, :schedule_tick}, state), do: {:noreply, state}
+
+  defp schedule_tick(state, delay) do
+    if state.timer, do: Process.cancel_timer(state.timer)
+    %{state | timer: :erlang.start_timer(delay, self(), :schedule_tick)}
+  end
+
+  defp valid_plan?(%{"projectName" => name, "request" => request, "locale" => locale}),
+    do: is_binary(name) and is_map(request) and locale in ["en", "zh-CN"]
+
+  defp valid_plan?(_), do: false
+
+  defp process_due(state) do
+    times = Map.new(state.plans, fn {id, plan} -> {id, plan["time"]} end)
+
+    with {:ok, %{"pending" => pending}} <- advance_queue(state.path, times) do
+      Enum.reduce_while(pending, :ok, fn trigger, :ok ->
+        plan = Map.fetch!(state.plans, trigger["projectId"])
+
+        case dispatch(state.path, trigger, plan) do
+          :skip -> {:cont, :ok}
+          _ -> {:halt, :ok}
+        end
+      end)
+    end
+  end
+
+  defp dispatch(
+         path,
+         %{
+           "runId" => "run-" <> suffix = occurrence,
+           "projectId" => project_id,
+           "scheduledAt" => time
+         },
+         plan
+       ) do
+    id = "run-elixir-" <> suffix
+
+    payload = %{
+      "run" => %{
+        "id" => id,
+        "workflowId" => "project:" <> project_id,
+        "workflowName" => plan["projectName"]
+      },
+      "request" => Map.put(plan["request"], "projectId", project_id),
+      "locale" => plan["locale"]
+    }
+
+    with {:error, :not_found} <- Runs.get(occurrence),
+         {:error, :not_found} <- Runs.get(id) do
+      case Workflow.prepare(payload, %{"type" => "schedule", "scheduledAt" => time}) do
+        {:ok, snapshot, execution, locale} ->
+          with {:ok, _} <- Runs.start(snapshot, execution, locale), do: ack(path, occurrence)
+
+        :error ->
+          with :ok <- ack(path, occurrence), do: :skip
+
+        {:error, :storage} = error ->
+          error
+      end
+    else
+      {:ok, _} -> with :ok <- ack(path, occurrence), do: :skip
+      error -> error
+    end
+  end
+
+  defp occurrence_id("run-elixir-" <> suffix), do: "run-" <> suffix
+  defp occurrence_id(id), do: id
+
+  defp advance_queue(path, times),
+    do: update_queue(path, &enqueue_due(&1, times, System.system_time(:millisecond)))
+
+  defp ack(path, id) do
+    with {:ok, _} <-
+           update_queue(path, fn state ->
+             Map.update!(state, "pending", &Enum.reject(&1, fn item -> item["runId"] == id end))
+           end),
+         do: :ok
   end
 
   defp parse_plans(plans) when is_list(plans) do
@@ -104,7 +224,7 @@ defmodule RedRed.Schedules do
 
   defp unix_epoch_seconds, do: :calendar.datetime_to_gregorian_seconds({{1970, 1, 1}, {0, 0, 0}})
 
-  # Rust uses the same occurrence ID so either executor can share the daily ledger.
+  # Keep occurrence IDs stable across restarts and match existing run records.
   defp run_id(project_id, date) do
     digest =
       :crypto.hash(:sha256, project_id <> ":" <> date)
@@ -118,7 +238,7 @@ defmodule RedRed.Schedules do
     with {:ok, state} <- read_queue(path),
          next = update.(state),
          :ok <- if(next == state, do: :ok, else: Runs.write_json(path, next)) do
-      {:ok, List.first(next["pending"])}
+      {:ok, next}
     else
       _ -> {:error, :storage}
     end
@@ -132,13 +252,15 @@ defmodule RedRed.Schedules do
              true <- is_map(dates) and is_list(pending),
              true <- Enum.all?(pending, &valid_trigger?/1) do
           {:ok, state}
+        else
+          _ -> {:error, :storage}
         end
 
       {:error, :enoent} ->
         {:ok, %{"lastQueuedDate" => %{}, "pending" => []}}
 
-      error ->
-        error
+      {:error, _} ->
+        {:error, :storage}
     end
   end
 

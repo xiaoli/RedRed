@@ -3,7 +3,7 @@
   "version": "1.0",
   "metadata": {
     "name": "文本摘要",
-    "description": "用一个 Agent 概括短文。退出 RedRed 后，后台仍会继续，重新打开可在运行历史查看。",
+    "description": "用一个 Agent 概括短文。在运行历史中查看进度和结果。",
     "createdAt": "2026-11-30T00:00:00Z",
     "updatedAt": "2026-11-30T00:00:00Z"
   },

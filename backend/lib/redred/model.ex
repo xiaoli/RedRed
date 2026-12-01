@@ -23,6 +23,20 @@ defmodule RedRed.Model do
     end
   end
 
+  def validate_output_schema(schema, locale) do
+    with true <- is_map(schema),
+         {:ok, _} <- build_validator(schema) do
+      {:ok, %{}}
+    else
+      false ->
+        {:error,
+         localized(locale, "The output schema must be a JSON object.", "输出 Schema 须为 JSON 对象")}
+
+      {:error, reason} ->
+        {:error, explain(reason, locale)}
+    end
+  end
+
   def valid_agent_config?(config, plugins, preparation_error) do
     (is_nil(config["outputSchema"]) or is_map(config["outputSchema"])) and
       Plugins.valid_selection?(config["pluginIds"], plugins, preparation_error) and
@@ -227,8 +241,8 @@ defmodule RedRed.Model do
 
   defp connection(config) do
     with {:ok, model} <- model_id(config["modelId"]),
-         {:ok, url} <- endpoint(config["baseUrl"]),
-         {:ok, headers} <- headers(config["apiKey"]) do
+         {:ok, url, basic_auth} <- endpoint(config["baseUrl"]),
+         {:ok, headers} <- headers(config["apiKey"], basic_auth) do
       body =
         %{"model" => model}
         |> Map.merge(Map.take(config, ["temperature"]))
@@ -275,10 +289,11 @@ defmodule RedRed.Model do
 
       base ->
         case URI.new(base) do
-          {:ok, %URI{scheme: scheme, host: host, userinfo: nil} = uri}
-          when scheme in ["http", "https"] and is_binary(host) and host != "" ->
+          {:ok, %URI{scheme: scheme, host: host, port: port} = uri}
+          when scheme in ["http", "https"] and is_binary(host) and host != "" and
+                 port in 1..65_535 ->
             path = String.trim_trailing(uri.path || "", "/") <> "/chat/completions"
-            {:ok, %URI{uri | path: path, fragment: nil}}
+            {:ok, %URI{uri | path: path, fragment: nil, userinfo: nil}, uri.userinfo}
 
           _ ->
             {:error, %{kind: "invalidBaseUrl"}}
@@ -288,19 +303,20 @@ defmodule RedRed.Model do
 
   defp endpoint(_), do: {:error, %{kind: "invalidBaseUrl"}}
 
-  defp headers(nil), do: {:ok, []}
+  defp headers(nil, basic_auth), do: headers("", basic_auth)
 
-  defp headers(key) when is_binary(key) do
+  defp headers(key, basic_auth) when is_binary(key) do
     key = String.trim(key)
 
     cond do
-      key == "" -> {:ok, []}
+      key == "" and is_nil(basic_auth) -> {:ok, []}
+      key == "" -> {:ok, [{"authorization", "Basic " <> Base.encode64(URI.decode(basic_auth))}]}
       Regex.match?(~r/\A[\x20-\x7e]+\z/, key) -> {:ok, [{"authorization", "Bearer " <> key}]}
       true -> {:error, %{kind: "invalidApiKey"}}
     end
   end
 
-  defp headers(_), do: {:error, %{kind: "invalidApiKey"}}
+  defp headers(_, _), do: {:error, %{kind: "invalidApiKey"}}
 
   defp response({:ok, %{status: status, body: body}}) when status in 200..299 do
     case JSON.decode(body) do

@@ -1,5 +1,5 @@
 defmodule RedRed.Workflow do
-  alias RedRed.{Model, Plugins, Runs}
+  alias RedRed.{Model, Plugins, Runs, Workspace}
   alias RedRed.Workflow.Graph
 
   @max_parallel_nodes 4
@@ -17,9 +17,9 @@ defmodule RedRed.Workflow do
       when is_binary(workflow_id) and is_binary(name) and is_list(nodes) and is_list(edges) and
              is_map(inputs) and locale in ["en", "zh-CN"] do
     with true <- valid_id?(id),
-         error when is_nil(error) or is_binary(error) <-
-           Map.get(request, "preparationError", request["knowledgeError"]),
-         {:ok, plugins} <- Plugins.prepare(request),
+         {:ok, request, plugins} <- Workspace.call({:workflow_resources, request, locale}),
+         nodes = request["nodes"],
+         error = request["preparationError"],
          true <- nodes != [] and Enum.all?(nodes, &valid_node?/1),
          true <- Enum.all?(nodes, &valid_agent_resources?(&1, plugins, error)),
          handoffs when is_nil(handoffs) or is_list(handoffs) <- request["handoffs"],
@@ -50,6 +50,7 @@ defmodule RedRed.Workflow do
 
       {:ok, run, plan, locale}
     else
+      {:error, :storage} = error -> error
       _ -> :error
     end
   end

@@ -1,6 +1,6 @@
-import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
+import { invoke, isTauri } from '@tauri-apps/api/core';
 import { useSystemStore } from '../stores/useSystemStore';
-import type { AgentNodeData, AgentResult, PluginSummary, Workflow, WorkflowExecution, WorkflowProgress, WorkflowRun, WorkflowRunHistory } from '../types';
+import type { AgentNodeData, AgentResult, PluginSummary, Workflow, WorkflowRun, WorkflowRunHistory } from '../types';
 import { LocalizedError, getLocale, getMessages } from './i18n';
 import { createId, parseWorkflow, serializeWorkflow } from './workflowFile';
 import type { WorkflowRunOptions } from './workflowLinks';
@@ -55,10 +55,12 @@ let scheduleSyncRevision = 0;
 
 export function syncProjectSchedules(schedules: ProjectSchedulePlan[]) {
   if (!isTauri()) return Promise.resolve();
+  const locale = getLocale();
   return invoke<void>('sync_project_schedules', {
-    schedules: schedules.map((schedule) => ({ ...schedule, locale: getLocale() })),
+    schedules: schedules.map((schedule) => ({ ...schedule, locale })),
     sessionId: scheduleSyncSession,
     revision: ++scheduleSyncRevision,
+    locale,
   });
 }
 
@@ -89,48 +91,26 @@ export function testModelConnection(config: { modelId: string; apiKey: string; b
   });
 }
 
-export function executeWorkflow(
-  runId: string,
-  workflow: Workflow,
-  inputs: Record<string, string>,
-  onProgress: (progress: WorkflowProgress) => void,
-  options?: WorkflowRunOptions,
-  projectId?: string,
-) {
-  return invoke<WorkflowExecution>('execute_workflow', {
-    run: { id: runId, workflowId: workflow.id, workflowName: workflow.metadata.name },
-    request: { ...createWorkflowRunRequest(workflow, inputs, options), projectId },
-    locale: getLocale(),
-    progress: new Channel(onProgress),
-  });
-}
-
 export function cancelWorkflow(runId: string) {
   return invoke<boolean>('cancel_workflow', { runId, locale: getLocale() });
 }
 
-export function startElixirWorkflow(
+export function startWorkflow(
   runId: string,
   workflow: Workflow,
   inputs: Record<string, string>,
-  allowDesktopFallback: boolean,
   options?: WorkflowRunOptions,
   projectId?: string,
 ) {
-  return invoke<WorkflowRun | null>('start_elixir_run', {
+  return invoke<WorkflowRun>('start_workflow', {
     run: { id: runId, workflowId: workflow.id, workflowName: workflow.metadata.name },
     request: { ...createWorkflowRunRequest(workflow, inputs, options), projectId },
     locale: getLocale(),
-    allowDesktopFallback,
   });
 }
 
-export function isElixirRunId(runId: string) {
-  return runId.startsWith('run-elixir-');
-}
-
 export function listWorkflowRuns() {
-  return invoke<WorkflowRunHistory>('list_workflow_runs');
+  return invoke<WorkflowRunHistory>('list_workflow_runs', { locale: getLocale() });
 }
 
 export function getWorkflowRun(runId: string) {
@@ -142,7 +122,7 @@ export function deleteWorkflowRun(runId: string) {
 }
 
 export function listPlugins() {
-  return invoke<PluginSummary[]>('list_plugins');
+  return invoke<PluginSummary[]>('list_plugins', { locale: getLocale() });
 }
 
 export function installPlugin() {

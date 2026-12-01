@@ -6,12 +6,7 @@ RedRed 是一款可视化多 Agent 工作流桌面应用。每个项目拥有独
 
 macOS 安装包自带 Elixir 后台。打开 RedRed 时会启动后台。关闭主窗口或退出应用时，后台和正在运行的工作流会一起停止。 [构建指南](RUN_LOCALLY.md#构建)
 
-安装 Node.js 22.12 或以上版本、Rust 1.90 或以上版本，以及当前系统的 Tauri 开发依赖。在仓库根目录运行下面两条命令。 [本地运行指南](RUN_LOCALLY.md)
-
-```sh
-npm ci
-npm run tauri:dev
-```
+从源码运行时，需要安装 Node.js、Rust、Elixir、Erlang/OTP 和系统的 Tauri 开发依赖。按本地运行指南启动 Elixir 和桌面开发版。 [本地运行指南](RUN_LOCALLY.md)
 
 RedRed 默认使用英文。通过顶部工具栏的语言菜单即可切换为简体中文，应用会记住选择。内置示例随界面切换，复制后按复制时的语言保存在「我的工作流」。 [界面语言](RUN_LOCALLY.md#界面语言)
 
@@ -31,12 +26,12 @@ RedRed 默认使用英文。通过顶部工具栏的语言菜单即可切换为�
 - **Project knowledge** 是保存在本机的 UTF-8 文本资料。用户明确决定 Agent 可以读取哪些属于当前项目或已共享到当前项目的资料。知识资料在运行时随任务内容发送给模型服务。
 - **Plugin** 是从目录安装的扩展包，可以包含 `SKILL.md` 技能和 MCP 连接。技能提供工作说明，MCP 连接把服务器上的可调用工具提供给 Agent。 [插件设计与格式](docs/AGENT_PLUGINS_DESIGN.md)
 
-macOS 安装包内的 Elixir 后台负责计算每日触发时间和保存待运行任务。试跑 Agent、手动运行工作流和项目，以及 macOS 的定时项目，都优先使用 Elixir。桌面端检查资料授权并读取已启用的插件，Elixir 为每个 Agent 加载其技能、发现 MCP 工具并校验调用参数。 [插件运行方式](docs/AGENT_PLUGINS_DESIGN.md#agent-运行)
+React、TypeScript 和 React Flow 负责画布与交互。Rust 负责 Tauri 桌面桥接，包括原生窗口、文件选择及导入导出、内置 Elixir 进程的启停，以及界面与后台之间的本机通信。Elixir 负责运行工作流和 Agent、测试模型连接、管理插件与知识资料、派发定时项目，以及保存工作区和运行历史。 [插件运行方式](docs/AGENT_PLUGINS_DESIGN.md#agent-运行)
 
 工作流可以导入和导出为 JSON。导入会添加到当前项目，或添加到默认的「我的工作流」。导出文件包含节点、工作流内部连线、输出 Schema、模型引用和插件 ID。项目归属、交接连线和视角保存在本机工作区。模型凭据与 MCP 配置存放在当前安装的应用中。运行时，RedRed 会把输入和输出 Schema 发给所选模型，并按工具调用把参数发给对应的 MCP 服务器。
 
 ## 参与开发
 
-界面使用 React、TypeScript 和 React Flow，桌面应用使用 Tauri 与 Rust，工作流后端使用 Elixir。参见 [后台试跑指南](RUN_LOCALLY.md#试跑-elixir-后台)、[贡献指南](CONTRIBUTING.md) 和 [路线图](TODO.md)。
+参见 [本地运行指南](RUN_LOCALLY.md)、[贡献指南](CONTRIBUTING.md) 和 [路线图](TODO.md)。
 
-RedRed 采用 MIT 许可证。React Flow 和 Elixir 后台使用的 MCP 依赖的许可可在「系统设置 → 关于」查看。 [MIT 许可证](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.txt)
+RedRed 采用 MIT 许可证。React Flow、MCP 和 YAML 解析依赖的许可可在「系统设置 → 关于」查看。 [MIT 许可证](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.txt)

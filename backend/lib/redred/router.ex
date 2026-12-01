@@ -1,7 +1,7 @@
 defmodule RedRed.Router do
   use Plug.Router, copy_opts_to_assign: :redred_endpoint_token
 
-  alias RedRed.{Model, Plugins}
+  alias RedRed.{Model, Plugins, Runs, Schedules, Workflow, Workspace}
 
   @preview_heartbeat_ms 1_000
 
@@ -49,51 +49,143 @@ defmodule RedRed.Router do
     preview_agent(conn, conn.body_params)
   end
 
-  post "/v1/runs" do
-    start_run(conn)
+  post "/v1/output-schema" do
+    respond(
+      conn,
+      Model.validate_output_schema(conn.body_params["schema"], conn.body_params["locale"])
+    )
   end
 
-  post "/v1/scheduled-runs" do
+  get "/v1/workspace" do
+    respond(conn, Workspace.call(:load))
+  end
+
+  put "/v1/workspace" do
     case conn.body_params do
-      %{"scheduledAt" => time} when is_integer(time) and time >= 0 ->
-        start_run(conn, %{"type" => "schedule", "scheduledAt" => time})
+      %{"revision" => revision, "contents" => contents, "locale" => locale} ->
+        respond(conn, Workspace.call({:save, revision, contents, locale}))
+
+      _ ->
+        respond(conn, {:error, :invalid_workspace})
+    end
+  end
+
+  post "/v1/knowledge/:action" do
+    operation =
+      case action do
+        "list" -> :list
+        "read" -> :read
+        "import" -> :import
+        "share" -> :share
+        "delete" -> :delete
+        _ -> nil
+      end
+
+    result =
+      case conn.body_params do
+        %{"projectId" => project} = params when is_binary(project) and not is_nil(operation) ->
+          if valid_knowledge_action?(operation, params) do
+            Workspace.call({:knowledge, operation, params, params["locale"]})
+          else
+            {:error, :invalid_workspace}
+          end
+
+        _ ->
+          {:error, :invalid_workspace}
+      end
+
+    respond(conn, result)
+  end
+
+  get "/v1/plugins" do
+    respond(conn, Workspace.call({:plugins, :list, nil, nil}))
+  end
+
+  post "/v1/plugins" do
+    case conn.body_params do
+      %{"source" => source, "locale" => locale} when is_binary(source) and source != "" ->
+        respond(conn, Workspace.call({:plugins, :install, source, locale}))
+
+      _ ->
+        respond(conn, {:error, :invalid_workspace})
+    end
+  end
+
+  post "/v1/plugins/uninstall" do
+    respond(
+      conn,
+      Workspace.call({:plugins, :uninstall, conn.body_params["id"], conn.body_params["locale"]})
+    )
+  end
+
+  post "/v1/runs" do
+    case Workflow.prepare(conn.body_params, %{"type" => "manual"}) do
+      {:ok, snapshot, plan, locale} ->
+        respond(conn, Runs.start(snapshot, plan, locale), 202)
+
+      :error ->
+        respond(conn, {:error, :invalid_workflow})
+
+      {:error, :storage} = error ->
+        respond(conn, error)
+    end
+  end
+
+  put "/v1/schedules" do
+    case conn.body_params do
+      %{"schedules" => schedules, "sessionId" => session_id, "revision" => revision} ->
+        respond(conn, Schedules.sync(schedules, session_id, revision))
 
       _ ->
         respond(conn, {:error, :invalid_schedules})
     end
   end
 
-  post "/v1/schedules/advance" do
-    respond(conn, RedRed.Schedules.advance(conn.body_params["schedules"]))
-  end
-
-  post "/v1/schedules/:id/ack" do
-    respond(conn, RedRed.Schedules.acknowledge(id))
-  end
-
   get "/v1/runs" do
-    reply(conn, 200, RedRed.Runs.list())
+    reply(conn, 200, Runs.list())
   end
 
   get "/v1/runs/:id" do
-    respond(conn, RedRed.Runs.get(id))
+    respond(conn, Runs.get(id))
   end
 
   post "/v1/runs/:id/cancel" do
-    respond(conn, RedRed.Runs.cancel(id))
+    respond(conn, Runs.cancel(id))
   end
 
   delete "/v1/runs/:id" do
-    respond(conn, RedRed.Runs.delete(id))
+    respond(conn, Schedules.delete_run(id))
   end
 
   match _ do
     respond(conn, {:error, :not_found})
   end
 
+  defp valid_knowledge_action?(:list, _), do: true
+
+  defp valid_knowledge_action?(:share, %{
+         "documentId" => id,
+         "targetProjectId" => target,
+         "enabled" => enabled
+       }),
+       do: is_binary(id) and is_binary(target) and is_boolean(enabled)
+
+  defp valid_knowledge_action?(:import, %{
+         "documentId" => id,
+         "name" => name,
+         "content" => content
+       }),
+       do: is_binary(id) and is_binary(name) and is_binary(content)
+
+  defp valid_knowledge_action?(action, %{"documentId" => id}) when action in [:read, :delete],
+    do: is_binary(id)
+
+  defp valid_knowledge_action?(_, _), do: false
+
   defp preview_agent(conn, %{"config" => config, "input" => input, "locale" => locale} = payload)
        when is_map(config) and is_binary(input) and locale in ["en", "zh-CN"] do
-    with {:ok, plugins} <- Plugins.prepare(payload),
+    with {:ok, config, plugins} <-
+           Workspace.call({:agent_resources, config, payload["projectId"], locale}),
          true <- Model.valid_agent_config?(config, plugins, nil) do
       selected = Plugins.for_agent(config, plugins)
       conn = conn |> json_headers() |> send_chunked(200)
@@ -105,6 +197,7 @@ defmodule RedRed.Router do
         Task.shutdown(task, :brutal_kill)
       end
     else
+      {:error, _} = error -> respond(conn, error)
       _ -> invalid_preview(conn)
     end
   end
@@ -140,20 +233,14 @@ defmodule RedRed.Router do
   defp preview_failed("zh-CN"), do: "Agent 试跑意外停止。"
   defp preview_failed("en"), do: "The Agent preview stopped unexpectedly."
 
-  defp start_run(conn, trigger \\ %{"type" => "manual"}) do
-    case RedRed.Workflow.prepare(conn.body_params, trigger) do
-      {:ok, snapshot, plan, locale} ->
-        respond(conn, RedRed.Runs.start(snapshot, plan, locale), 202)
-
-      :error ->
-        respond(conn, {:error, :invalid_workflow})
-    end
-  end
-
   defp respond(conn, result, success_status \\ 200)
   defp respond(conn, {:ok, body}, status), do: reply(conn, status, body)
   defp respond(conn, {:error, :not_found}, _status), do: reply(conn, 404, %{error: "notFound"})
   defp respond(conn, {:error, :running}, _status), do: reply(conn, 409, %{error: "running"})
+  defp respond(conn, {:error, :busy}, _status), do: reply(conn, 409, %{error: "busy"})
+
+  defp respond(conn, {:error, :invalid_workspace}, _status),
+    do: reply(conn, 422, %{error: "invalidWorkspace"})
 
   defp respond(conn, {:error, :invalid_workflow}, _status),
     do: reply(conn, 422, %{error: "invalidWorkflow"})
@@ -162,6 +249,9 @@ defmodule RedRed.Router do
     do: reply(conn, 422, %{error: "invalidSchedules"})
 
   defp respond(conn, {:error, :storage}, _status), do: reply(conn, 500, %{error: "storage"})
+
+  defp respond(conn, {:error, message}, _status) when is_binary(message),
+    do: reply(conn, 422, %{message: message})
 
   defp reply(conn, status, body) do
     conn

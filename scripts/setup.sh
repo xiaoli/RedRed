@@ -14,4 +14,4 @@ if ! command -v cargo >/dev/null; then
 fi
 
 npm ci
-echo "运行 npm run tauri:dev 启动桌面应用。"
+echo "按 RUN_LOCALLY.md 启动 Elixir 后台和桌面开发版。"

@@ -212,7 +212,6 @@ export const en = {
     startError: (details: string) => `Could not start the run. ${details}`,
     refreshError: (details: string) => `Could not refresh this run. Retrying. ${details}`,
     cancelError: (details: string) => `Could not cancel the run. ${details}`,
-    saveHistoryError: (details: string) => `Could not save the run to history. ${details}`,
     results: 'Node results',
     progress: 'Workflow progress',
     progressCount: (completed: number, total: number, skipped: number) =>
@@ -237,7 +236,6 @@ export const en = {
     loading: 'Loading run history…',
     loadingDetail: 'Loading run details…',
     empty: 'No runs yet.',
-    backgroundUnavailable: 'Waiting for the Elixir service to reconnect.',
     manualTrigger: 'Manual',
     scheduleTrigger: 'Scheduled',
     scheduledFor: (date: string) => `Scheduled for ${date}`,

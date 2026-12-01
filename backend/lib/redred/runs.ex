@@ -11,11 +11,14 @@ defmodule RedRed.Runs do
   def update(id, update), do: GenServer.call(__MODULE__, {:update, id, update})
 
   @impl true
-  def init(directory) do
-    File.mkdir_p!(directory)
-    state = %{directory: directory, active: %{}}
+  def init(directory) when is_binary(directory), do: init({directory, nil})
 
-    for id <- ids(state), {:ok, %{"status" => "running"} = run} <- [read(state, id)] do
+  def init({directory, legacy_directory}) do
+    File.mkdir_p!(directory)
+    state = %{directory: directory, legacy_directory: legacy_directory, active: %{}}
+
+    for id <- directory_ids(directory, &Workflow.valid_id?/1),
+        {:ok, %{"status" => "running"} = run} <- [read(state, id)] do
       save(state, Workflow.finish(run, "interrupted"))
     end
 
@@ -25,6 +28,9 @@ defmodule RedRed.Runs do
   @impl true
   def handle_call({:start, %{"id" => id} = run, plan, locale}, _from, state) do
     case snapshot(state, id) do
+      {:error, :not_found} when map_size(state.active) > 0 ->
+        {:reply, {:error, :busy}, state}
+
       {:error, :not_found} ->
         with :ok <- save(state, run) do
           case Task.Supervisor.start_child(RedRed.RunTasks, fn ->
@@ -137,28 +143,49 @@ defmodule RedRed.Runs do
   end
 
   defp ids(state) do
-    state.directory
-    |> File.ls!()
-    |> Enum.filter(&String.ends_with?(&1, ".json"))
-    |> Enum.map(&Path.rootname/1)
-    |> Enum.filter(&Workflow.valid_id?/1)
+    directory_ids(state.directory, &Workflow.valid_id?/1) ++
+      directory_ids(state.legacy_directory, &legacy_id?/1)
   end
 
+  defp directory_ids(nil, _valid), do: []
+
+  defp directory_ids(directory, valid) do
+    case File.ls(directory) do
+      {:ok, entries} ->
+        for entry <- entries,
+            String.ends_with?(entry, ".json"),
+            id = Path.rootname(entry),
+            valid.(id),
+            do: id
+
+      _ ->
+        []
+    end
+  end
+
+  defp legacy_id?(id), do: is_binary(id) and Regex.match?(~r/\Arun-[0-9a-f]{32}\z/, id)
+
   defp read(state, id) do
-    with true <- Workflow.valid_id?(id),
-         {:ok, contents} <- File.read(path(state, id)),
+    with path when is_binary(path) <- path(state, id),
+         {:ok, contents} <- File.read(path),
          {:ok, %{"id" => ^id, "nodes" => nodes, "startedAt" => time} = run} <-
            JSON.decode(contents),
          true <- is_list(nodes) and is_integer(time) do
-      {:ok, run}
+      {:ok, Map.put_new(run, "trigger", %{"type" => "manual"})}
     else
-      false -> {:error, :not_found}
+      nil -> {:error, :not_found}
       {:error, :enoent} -> {:error, :not_found}
       _ -> {:error, :storage}
     end
   end
 
-  defp path(state, id), do: Path.join(state.directory, id <> ".json")
+  defp path(state, id) do
+    cond do
+      Workflow.valid_id?(id) -> Path.join(state.directory, id <> ".json")
+      state.legacy_directory && legacy_id?(id) -> Path.join(state.legacy_directory, id <> ".json")
+      true -> nil
+    end
+  end
 
   defp save(state, run) do
     if write_json(path(state, run["id"]), run) == :ok, do: :ok, else: {:error, :storage}
@@ -170,13 +197,19 @@ defmodule RedRed.Runs do
     try do
       with {:ok, :ok} <-
              File.open(temporary, [:write, :binary, :exclusive], fn file ->
-               :ok = File.chmod(temporary, 0o600)
-               IO.binwrite(file, JSON.encode_to_iodata!(value))
+               with :ok <- restrict_permissions(temporary),
+                    :ok <- IO.binwrite(file, JSON.encode_to_iodata!(value)) do
+                 :file.sync(file)
+               end
              end) do
         File.rename(temporary, path)
       end
     after
       File.rm(temporary)
     end
+  end
+
+  defp restrict_permissions(path) do
+    if match?({:unix, _}, :os.type()), do: File.chmod(path, 0o600), else: :ok
   end
 end

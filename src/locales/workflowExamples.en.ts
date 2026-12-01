@@ -52,7 +52,7 @@ export const codeReviewEn = {
 
 export const quickSummaryEn = {
   name: 'Quick Summary',
-  description: 'Summarize a short text with one Agent. The background service keeps running when you quit RedRed. Open Run history to see the same run.',
+  description: 'Summarize a short text with one Agent. Open Run history to check progress and view the result.',
   nodes: {
     source: {
       label: 'Source text',

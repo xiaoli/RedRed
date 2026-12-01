@@ -6,7 +6,8 @@ defmodule RedRed.Application do
     managed = System.get_env("REDRED_BACKEND_MANAGED") == "1"
     directory = data_directory(managed)
     File.mkdir_p!(directory)
-    File.chmod!(directory, 0o700)
+    if match?({:unix, _}, :os.type()), do: File.chmod!(directory, 0o700)
+    workspace = System.get_env("REDRED_WORKSPACE_DIR") || Path.dirname(directory)
 
     token = :crypto.strong_rand_bytes(32) |> Base.url_encode64(padding: false)
     default_port = if managed, do: "0", else: "17543"
@@ -27,9 +28,9 @@ defmodule RedRed.Application do
     children = [
       http,
       {Task.Supervisor, name: RedRed.RunTasks},
-      {RedRed.Runs, Path.join(directory, "runs")},
-      {RedRed.Schedules,
-       System.get_env("REDRED_SCHEDULE_FILE") || Path.join(directory, "project-schedules.json")}
+      {RedRed.Workspace, workspace},
+      {RedRed.Runs, {Path.join(directory, "runs"), Path.join(workspace, "runs")}},
+      {RedRed.Schedules, Path.join(workspace, "project-schedules.json")}
     ]
 
     # A new listener may get a different port. Exit on failure so the published

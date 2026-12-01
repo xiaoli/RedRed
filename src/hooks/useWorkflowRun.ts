@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { cancelWorkflow, executeWorkflow, getWorkflowRun, startElixirWorkflow } from '../lib/api';
+import { cancelWorkflow, getWorkflowRun, startWorkflow } from '../lib/api';
 import { LocalizedError, asError, errorText } from '../lib/i18n';
 import { createId } from '../lib/workflowFile';
 import type { WorkflowRunOptions } from '../lib/workflowLinks';
@@ -9,7 +9,6 @@ export function useWorkflowRun() {
   const activeId = useRef<string | null>(null);
   const [run, setRun] = useState<WorkflowRun | null>(null);
   const [error, setError] = useState<Error | null>(null);
-  const [historyError, setHistoryError] = useState<string | null>(null);
   const [canCancel, setCanCancel] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [backgroundId, setBackgroundId] = useState<string | null>(null);
@@ -49,14 +48,13 @@ export function useWorkflowRun() {
     };
   }, [backgroundId]);
 
-  async function start(workflow: Workflow, inputs: Record<string, string>, options?: WorkflowRunOptions, projectId?: string, background?: 'preferred' | 'required') {
+  async function start(workflow: Workflow, inputs: Record<string, string>, options?: WorkflowRunOptions, projectId?: string) {
     if (activeId.current) return;
-    let id = createId(background ? 'run-elixir' : 'run');
+    const id = createId('run-elixir');
     let watching = false;
     activeId.current = id;
     setError(null);
     setRefreshError(null);
-    setHistoryError(null);
     const initialRun: WorkflowRun = {
       id,
       workflowId: workflow.id,
@@ -79,40 +77,13 @@ export function useWorkflowRun() {
     };
     setRun(initialRun);
     try {
-      if (background) {
-        const snapshot = await startElixirWorkflow(
-          id,
-          workflow,
-          inputs,
-          background === 'preferred',
-          options,
-          projectId,
-        );
-        if (snapshot) {
-          setRun(snapshot);
-          if (snapshot.status === 'running') {
-            watching = true;
-            setCanCancel(true);
-            setBackgroundId(id);
-          }
-          return;
-        }
-        id = createId('run');
-        activeId.current = id;
-        setRun({ ...initialRun, id });
+      const snapshot = await startWorkflow(id, workflow, inputs, options, projectId);
+      setRun(snapshot);
+      if (snapshot.status === 'running') {
+        watching = true;
+        setCanCancel(true);
+        setBackgroundId(id);
       }
-      const result = await executeWorkflow(id, workflow, inputs, (update) => {
-        if (activeId.current !== update.runId) return;
-        if (update.type === 'started') setCanCancel(true);
-        setRun((current) => {
-          if (current?.id !== update.runId || current.status !== 'running') return current;
-          return update.type === 'started'
-            ? { ...current, startedAt: update.startedAt }
-            : { ...current, nodes: current.nodes.map((node) => node.id === update.node.id ? update.node : node) };
-        });
-      }, options, projectId);
-      setRun(result.run);
-      setHistoryError(result.historyError);
     } catch (problem) {
       setRun(null);
       const error = asError(problem);
@@ -146,8 +117,7 @@ export function useWorkflowRun() {
     setRun(null);
     setError(null);
     setRefreshError(null);
-    setHistoryError(null);
   }
 
-  return { run, error: error ?? refreshError, historyError, canCancel, cancelling, start, cancel, reset, isActive: () => activeId.current !== null };
+  return { run, error: error ?? refreshError, canCancel, cancelling, start, cancel, reset, isActive: () => activeId.current !== null };
 }
