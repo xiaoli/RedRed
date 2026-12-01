@@ -1,4 +1,4 @@
-import type { Workflow, WorkflowEdge } from '../types';
+import type { AgentNode, InputNode, Workflow, WorkflowEdge, WorkflowNode } from '../types';
 import { canvasNodeId, placementKey, type WorkflowPlacement } from './workspaceLayout';
 
 export interface WorkflowPort {
@@ -45,6 +45,20 @@ export function validateLink(
 export interface WorkflowRunOptions {
   handoffs: WorkflowEdge[];
   priorities?: Record<string, number>;
+}
+
+export function isReviewFeedback(edge: WorkflowEdge, source: WorkflowNode | undefined) {
+  return edge.sourceHandle === 'false' && source?.type === 'condition' && source.data.maxReviewRounds !== undefined;
+}
+
+export function workflowEntryNodes(workflow: Workflow, handoffs: WorkflowEdge[] = []) {
+  const nodes = new Map(workflow.nodes.map((node) => [node.id, node]));
+  const incoming = new Set(handoffs.map((edge) => edge.target));
+  for (const edge of workflow.edges) {
+    if (!isReviewFeedback(edge, nodes.get(edge.source))) incoming.add(edge.target);
+  }
+  return workflow.nodes.filter((node): node is InputNode | AgentNode =>
+    (node.type === 'input' || node.type === 'agent') && !incoming.has(node.id));
 }
 
 export function compileProjectRun(

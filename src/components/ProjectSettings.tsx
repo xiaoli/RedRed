@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { ArrowDown, X } from 'lucide-react';
 import { useMessages } from '../lib/i18n';
 import { canvasNodeId, type WorkspaceProject } from '../lib/workspaceLayout';
-import type { LinkError, WorkflowLink } from '../lib/workflowLinks';
+import { workflowEntryNodes, type LinkError, type WorkflowLink } from '../lib/workflowLinks';
 import { useWorkflowStore } from '../stores/useWorkflowStore';
 import type { Workflow } from '../types';
 
@@ -38,14 +38,11 @@ export function ProjectSettings({ project, workflows, links, errors, disabled }:
   const from = outputs.find((port) => port.key === source)?.endpoint;
   const to = inputs.find((port) => port.key === target)?.endpoint;
   const canLink = outputs.some((output) => inputs.some((input) => output.endpoint.workflowId !== input.endpoint.workflowId));
-  const incoming = new Set<string>();
-  for (const workflow of workflows) {
-    for (const edge of workflow.edges) incoming.add(canvasNodeId({ kind: 'workflow', id: workflow.id }, edge.target));
-  }
-  for (const link of links) incoming.add(canvasNodeId({ kind: 'workflow', id: link.to.workflowId }, link.to.nodeId));
-  const scheduledInputs = workflows.flatMap((workflow) => workflow.nodes.flatMap((node) => {
+  const linkedInputs = new Set(links.map(({ to }) =>
+    canvasNodeId({ kind: 'workflow', id: to.workflowId }, to.nodeId)));
+  const scheduledInputs = workflows.flatMap((workflow) => workflowEntryNodes(workflow).flatMap((node) => {
     const key = canvasNodeId({ kind: 'workflow', id: workflow.id }, node.id);
-    if (node.type !== 'input' && node.type !== 'agent' || incoming.has(key)) return [];
+    if (linkedInputs.has(key)) return [];
     return [{
       key,
       label: workflow.metadata.name + ' / ' + node.data.label,

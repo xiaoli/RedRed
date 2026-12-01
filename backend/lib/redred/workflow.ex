@@ -3,6 +3,8 @@ defmodule RedRed.Workflow do
   alias RedRed.Workflow.Graph
 
   @max_parallel_nodes 4
+  @max_review_rounds 10
+  @attempt_fields ~w(status startedAt finishedAt result error selectedBranch reviewRound)
 
   def valid_id?(id), do: is_binary(id) and Regex.match?(~r/\Arun-elixir-[0-9a-f]{32}\z/, id)
 
@@ -66,7 +68,8 @@ defmodule RedRed.Workflow do
       ready: :queue.from_list(graph.ready),
       remaining: graph.remaining,
       settled: %{},
-      running: %{}
+      running: %{},
+      feedback: %{}
     }
 
     dispatch(id, graph, locale, state)
@@ -112,8 +115,10 @@ defmodule RedRed.Workflow do
 
   defp valid_data?("output", _), do: true
 
-  defp valid_data?("condition", %{"field" => field}) when is_binary(field),
-    do: String.trim(field) != ""
+  defp valid_data?("condition", %{"field" => field} = data) when is_binary(field),
+    do:
+      String.trim(field) != "" and
+        data["maxReviewRounds"] in [nil | Enum.to_list(1..@max_review_rounds)]
 
   defp valid_data?(_, _), do: false
 
@@ -179,7 +184,10 @@ defmodule RedRed.Workflow do
           {result, ^branch} <- [Map.fetch!(state.settled, source)],
           do: {source, result}
 
-    if incoming != [] and sources == [] do
+    gate = graph.review_nodes[node_id]
+    review = graph.reviews[gate]
+
+    if (incoming != [] and sources == []) or missing_draft?(review, node_id, sources) do
       persist(
         id,
         &update_node(&1, node_id, fn node ->
@@ -191,12 +199,38 @@ defmodule RedRed.Workflow do
     else
       node = Map.fetch!(graph.nodes, node_id)
       input = node_input(graph, node, sources)
+      input = review_input(input, state.feedback[node_id], locale)
       plugins = Plugins.for_node(node, graph.plugins)
-      persist(id, &start_node(&1, node_id))
+      round = if review, do: review_round(state, review)
+      persist(id, &start_node(&1, node_id, round))
       # Linked tasks stop with the workflow coordinator when the run is cancelled.
       task = Task.async(fn -> run_node(node, input, plugins, locale) end)
       %{state | running: Map.put(state.running, task.ref, {node_id, task})}
     end
+  end
+
+  defp missing_draft?(%{reviewer: id, writer: writer}, id, sources),
+    do: not List.keymember?(sources, writer, 0)
+
+  defp missing_draft?(_, _, _), do: false
+
+  defp review_round(state, %{writer: writer}) do
+    case state.feedback[writer] do
+      %{round: round} -> round
+      nil -> 1
+    end
+  end
+
+  defp review_input(input, nil, _locale), do: input
+
+  defp review_input(input, %{draft: draft, feedback: feedback}, locale) do
+    original = localized(locale, "Original input", "原始输入")
+    previous = localized(locale, "Previous draft", "上一版草稿")
+    comments = localized(locale, "Latest review feedback", "本轮验收意见")
+
+    text_result(
+      "#{original}\n#{input["output"]}\n\n#{previous}\n#{draft["output"]}\n\n#{comments}\n#{feedback["output"]}"
+    )
   end
 
   defp await_node(id, _graph, _locale, %{running: running}) when map_size(running) == 0 do
@@ -208,18 +242,74 @@ defmodule RedRed.Workflow do
       {ref, outcome} when is_map_key(running, ref) ->
         Process.demonitor(ref, [:flush])
         {{node_id, _task}, running} = Map.pop!(running, ref)
+        state = %{state | running: running}
 
         case outcome do
           {:ok, result, branch} ->
-            persist(id, &put_result(&1, node_id, result, branch))
-            state = settle(%{state | running: running}, graph, node_id, {result, branch})
-            dispatch(id, graph, locale, state)
+            complete_node(id, graph, locale, state, node_id, result, branch)
 
           {:error, error} ->
-            Enum.each(running, fn {_, {_, task}} -> Task.shutdown(task, :brutal_kill) end)
-            persist(id, &(&1 |> fail_node(node_id, error) |> finish("failed", error)))
+            fail_run(id, state, node_id, error)
         end
     end
+  end
+
+  defp complete_node(id, graph, locale, state, node_id, result, branch) do
+    case graph.reviews[node_id] do
+      nil ->
+        persist(id, &put_result(&1, node_id, result, branch))
+        dispatch(id, graph, locale, settle(state, graph, node_id, {result, branch}))
+
+      %{writer: writer} when branch == "true" ->
+        {draft, nil} = Map.fetch!(state.settled, writer)
+        persist(id, &put_result(&1, node_id, result, branch))
+        state = %{state | feedback: Map.delete(state.feedback, writer)}
+        dispatch(id, graph, locale, settle(state, graph, node_id, {draft, branch}))
+
+      review ->
+        retry_review(id, graph, locale, state, node_id, review, result)
+    end
+  end
+
+  defp retry_review(id, graph, locale, state, gate, review, result) do
+    %{writer: writer, reviewer: reviewer, max_rounds: limit} = review
+    round = review_round(state, review)
+
+    if round < limit do
+      members = [writer, reviewer, gate]
+
+      persist(id, fn run ->
+        run |> put_result(gate, result, "false") |> next_review_round(members, round + 1)
+      end)
+
+      {draft, nil} = Map.fetch!(state.settled, writer)
+
+      state = %{
+        state
+        | ready: :queue.in(writer, state.ready),
+          # The external predecessors are settled. Wait only for the new draft and review.
+          remaining: %{state.remaining | reviewer => 1, gate => 1},
+          settled: Map.drop(state.settled, members),
+          feedback:
+            Map.put(state.feedback, writer, %{round: round + 1, draft: draft, feedback: result})
+      }
+
+      dispatch(id, graph, locale, state)
+    else
+      error =
+        localized(
+          locale,
+          "The draft did not pass review after #{limit} rounds. See the last draft and feedback below.",
+          "已验收 #{limit} 轮，末稿仍未通过。可在下方查看末稿和验收意见。"
+        )
+
+      fail_run(id, state, gate, error, &put_result(&1, gate, result, "false"))
+    end
+  end
+
+  defp fail_run(id, state, node_id, error, save_result \\ &Function.identity/1) do
+    Enum.each(state.running, fn {_, {_, task}} -> Task.shutdown(task, :brutal_kill) end)
+    persist(id, &(&1 |> save_result.() |> fail_node(node_id, error) |> finish("failed", error)))
   end
 
   defp settle(state, graph, node_id, outcome) do
@@ -320,8 +410,36 @@ defmodule RedRed.Workflow do
     }
   end
 
-  defp start_node(run, id),
-    do: update_node(run, id, &%{&1 | "status" => "running", "startedAt" => now()})
+  defp start_node(run, id, round) do
+    update_node(run, id, fn node ->
+      node = %{node | "status" => "running", "startedAt" => now()}
+      if round, do: Map.put(node, "reviewRound", round), else: node
+    end)
+  end
+
+  defp next_review_round(run, members, round) do
+    update_in(run["nodes"], fn nodes ->
+      Enum.map(nodes, fn node ->
+        if node["id"] in members do
+          attempts = Map.get(node, "previousAttempts", []) ++ [Map.take(node, @attempt_fields)]
+
+          node
+          |> Map.merge(%{
+            "status" => "waiting",
+            "startedAt" => nil,
+            "finishedAt" => nil,
+            "result" => nil,
+            "error" => nil,
+            "reviewRound" => round,
+            "previousAttempts" => attempts
+          })
+          |> Map.delete("selectedBranch")
+        else
+          node
+        end
+      end)
+    end)
+  end
 
   defp put_result(run, id, result, branch) do
     time = now()

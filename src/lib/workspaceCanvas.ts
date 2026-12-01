@@ -1,6 +1,7 @@
 import { MarkerType, type Edge, type Node, type Rect, type XYPosition } from '@xyflow/react';
 import type { Messages } from './i18n';
 import type { WorkflowSelection } from './workflowLibrary';
+import { isReviewFeedback } from './workflowLinks';
 import { canvasNodeId, examplesProjectId, frameId, moveRect, placeFrame, placementKey, workflowBounds, type WorkspaceLayout } from './workspaceLayout';
 import type { Workflow, WorkflowNode } from '../types';
 
@@ -17,6 +18,7 @@ export type CanvasFrameData = {
 };
 export type CanvasEdge = Edge & ({ workflow: WorkflowSelection; edgeId: string } | { projectId: string });
 const pipeColor = '#3d67ba';
+const reviewColor = '#b45309';
 
 function subtract(point: XYPosition, offset: XYPosition): XYPosition {
   return { x: point.x - offset.x, y: point.y - offset.y };
@@ -54,6 +56,7 @@ export function buildProjectCanvas(
     occupied.push(rect);
 
     const workflowId = frameId(target);
+    const byId = new Map(workflow.nodes.map((node) => [node.id, node]));
     const labels = new Map(workflow.nodes.map((node) => [node.id, node.data.label || canvas.types[node.type]]));
     const ports = (type: 'input' | 'output') => example ? undefined : workflow.nodes.flatMap((node) => node.type === type
       ? [{ id: canvasNodeId(target, node.id), label: labels.get(node.id)! }]
@@ -79,11 +82,16 @@ export function buildProjectCanvas(
     }
 
     for (const edge of workflow.edges) {
+      const feedback = isReviewFeedback(edge, byId.get(edge.source));
       edges.push({
         ...edge, id: workflowId + ':edge:' + encodeURIComponent(JSON.stringify(edge.id)), workflow: target, edgeId: edge.id,
         source: canvasNodeId(target, edge.source), target: canvasNodeId(target, edge.target),
         deletable: !example, reconnectable: !example, zIndex: 2,
-        ariaLabel: canvas.connection(labels.get(edge.source) ?? edge.source, labels.get(edge.target) ?? edge.target),
+        type: feedback ? 'reviewFeedback' : undefined,
+        style: feedback ? { stroke: reviewColor, strokeWidth: 2, strokeDasharray: '5 4' } : undefined,
+        markerEnd: feedback ? { type: MarkerType.ArrowClosed, color: reviewColor } : undefined,
+        ariaLabel: (feedback ? canvas.revise + '. ' : '') +
+          canvas.connection(labels.get(edge.source) ?? edge.source, labels.get(edge.target) ?? edge.target),
       });
     }
   }

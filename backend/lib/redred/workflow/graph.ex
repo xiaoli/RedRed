@@ -7,6 +7,8 @@ defmodule RedRed.Workflow.Graph do
          {:ok, handoff_connections} <- connections(handoffs, by_id, :handoff),
          connections = connections ++ handoff_connections,
          true <- unique_connections?(connections),
+         {:ok, reviews, review_nodes} <- review_loops(nodes, by_id, connections),
+         connections = Enum.reject(connections, &feedback_edge?(&1, reviews)),
          true <- acyclic?(by_id, connections) do
       upstream =
         Enum.group_by(connections, &elem(&1, 1), fn {source, _, branch} -> {source, branch} end)
@@ -23,7 +25,9 @@ defmodule RedRed.Workflow.Graph do
            upstream: upstream,
            downstream: downstream,
            remaining: remaining,
-           ready: ready
+           ready: ready,
+           reviews: reviews,
+           review_nodes: review_nodes
          }}
       else
         :error
@@ -32,6 +36,41 @@ defmodule RedRed.Workflow.Graph do
       _ -> :error
     end
   end
+
+  defp review_loops(nodes, by_id, connections) do
+    incoming = Enum.group_by(connections, &elem(&1, 1))
+    outgoing = Enum.group_by(connections, &elem(&1, 0))
+
+    conditions =
+      for %{"id" => id, "type" => "condition", "data" => %{"maxReviewRounds" => rounds}} <-
+            nodes,
+          rounds != nil,
+          do: {id, rounds}
+
+    Enum.reduce_while(conditions, {:ok, %{}, %{}}, fn {gate, rounds}, {:ok, reviews, members} ->
+      with [{reviewer, ^gate, nil}] <- incoming[gate],
+           [{^gate, writer, "false"}] <-
+             Enum.filter(outgoing[gate] || [], &(elem(&1, 2) == "false")),
+           true <- Enum.any?(outgoing[gate], &(elem(&1, 2) == "true")),
+           true <- writer != reviewer,
+           %{"type" => "agent"} <- by_id[writer],
+           %{"type" => "agent"} <- by_id[reviewer],
+           [{^writer, ^reviewer, nil}] <- outgoing[writer],
+           [{^reviewer, ^gate, nil}] <- outgoing[reviewer],
+           true <- Enum.all?([writer, reviewer, gate], &(not is_map_key(members, &1))) do
+        review = %{writer: writer, reviewer: reviewer, max_rounds: rounds}
+        members = Map.merge(members, %{writer => gate, reviewer => gate, gate => gate})
+        {:cont, {:ok, Map.put(reviews, gate, review), members}}
+      else
+        _ -> {:halt, :error}
+      end
+    end)
+  end
+
+  defp feedback_edge?({source, target, "false"}, reviews),
+    do: match?(%{writer: ^target}, reviews[source])
+
+  defp feedback_edge?(_, _), do: false
 
   defp connections(edges, nodes, kind) do
     edges

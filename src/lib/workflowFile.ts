@@ -3,6 +3,8 @@ import { LocalizedError, type Messages } from './i18n';
 
 type FieldLabel = (messages: Messages['file']) => string;
 
+export const maxWorkflowReviewRounds = 10;
+
 function object(value: unknown, label: FieldLabel): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw new LocalizedError(({ file }) => file.mustBeObject(label(file)));
@@ -81,8 +83,14 @@ function readNode(value: unknown, includeProjectKnowledge: boolean): WorkflowNod
       return { id, type, position, data: { label, defaultValue: text(data.defaultValue) } };
     case 'output':
       return { id, type, position, data: { label } };
-    case 'condition':
-      return { id, type, position, data: { label, field: text(data.field) } };
+    case 'condition': {
+      const maxReviewRounds = data.maxReviewRounds == null ? undefined : number(data.maxReviewRounds);
+      if (data.maxReviewRounds != null &&
+        (maxReviewRounds === undefined || !Number.isInteger(maxReviewRounds) || maxReviewRounds < 1 || maxReviewRounds > maxWorkflowReviewRounds)) {
+        throw new LocalizedError(({ file }) => file.badReviewRounds(label, maxWorkflowReviewRounds));
+      }
+      return { id, type, position, data: { label, field: text(data.field), maxReviewRounds } };
+    }
     default:
       throw new LocalizedError(({ file }) => file.badType(id));
   }

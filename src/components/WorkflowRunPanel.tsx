@@ -3,7 +3,7 @@ import { Download, FolderOpen, Play, Square, X } from 'lucide-react';
 import { exportMeetingMinutes, importMeetingNotes } from '../lib/api';
 import { LocalizedError, asError, errorText, useListFormatter, useMessages } from '../lib/i18n';
 import { meetingExampleId } from '../lib/workflowExamples';
-import type { WorkflowRunOptions } from '../lib/workflowLinks';
+import { workflowEntryNodes, type WorkflowRunOptions } from '../lib/workflowLinks';
 import type { useWorkflowRun } from '../hooks/useWorkflowRun';
 import { useSystemStore } from '../stores/useSystemStore';
 import { availableModelOptions } from '../utils/modelConfig';
@@ -36,11 +36,7 @@ export function WorkflowRunPanel({ workflow, execution, onClose, visible, fileBu
   const list = useListFormatter();
   const { run, error, canCancel, cancelling, start, cancel } = execution;
   const providers = useSystemStore((state) => state.config.providers);
-  const hasUpstream = new Set(workflow.edges.map((edge) => edge.target));
-  const linkedInputs = new Set(projectRun?.handoffs.map((edge) => edge.target));
-  const fields = workflow.nodes.filter((node) =>
-    (node.type === 'input' && !linkedInputs.has(node.id)) || (node.type === 'agent' && !hasUpstream.has(node.id))
-  );
+  const fields = workflowEntryNodes(workflow, projectRun?.handoffs);
   const [draft, setDraft] = useState(() => new Map<string, string>());
   const [notesFile, setNotesFile] = useState<string | null>(null);
   const [notesError, setNotesError] = useState<Error | null>(null);

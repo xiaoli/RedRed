@@ -1,0 +1,75 @@
+{
+  "id": "trial-launch-checklist",
+  "version": "1.0",
+  "metadata": {
+    "name": "试用发布行动清单",
+    "description": "根据发布纪要验收一份漏写截止时间的初稿。退回后自动修改，验收通过后交付清单。",
+    "createdAt": "2026-12-01T00:00:00Z",
+    "updatedAt": "2026-12-01T00:00:00Z"
+  },
+  "nodes": [
+    {
+      "id": "brief",
+      "type": "input",
+      "position": { "x": 12, "y": 18 },
+      "data": {
+        "label": "发布纪要与初稿",
+        "defaultValue": "发布纪要\n- 小林负责发出 5 份试用邀请，周一 10:00 前完成。\n- 小周负责检查演示环境，周二 16:00 前完成。\n- 小陈负责汇总首批试用反馈，周三 12:00 前完成。\n\n初稿\n- 发出 5 份试用邀请｜小林｜周一 10:00\n- 检查演示环境｜小周｜待填写\n- 汇总首批试用反馈｜小陈｜周三 12:00"
+      }
+    },
+    {
+      "id": "draft",
+      "type": "agent",
+      "position": { "x": 270, "y": 112 },
+      "data": {
+        "label": "撰写与修订",
+        "role": "行动清单撰写员",
+        "modelId": "openai/gpt-4.1-mini",
+        "systemPrompt": "输出简体中文 Markdown 行动清单，每行包含任务、负责人和截止时间。首次收到发布纪要与初稿时，只把初稿排成清单，保留空项和「待填写」，等验收后再补。收到上一版和验收意见时，以发布纪要为依据逐条修正清单，保留已经正确的内容。每次仅输出完整清单。"
+      }
+    },
+    {
+      "id": "review",
+      "type": "agent",
+      "position": { "x": 196, "y": 236 },
+      "data": {
+        "label": "核对清单",
+        "role": "发布交付验收员",
+        "modelId": "openai/gpt-4.1-mini",
+        "systemPrompt": "仅验收「撰写与修订」提供的最新清单。以「发布纪要与初稿」里的发布纪要为准，逐条核对任务、负责人、截止时间和原文一致性。任务遗漏、凭空增加、重复、负责人或截止时间有误或待填写时，返回 accepted=false，feedback 用简体中文写出每一条需要修改的内容及纪要中的正确信息。每项都正确齐全才返回 accepted=true，feedback 写空字符串。只返回包含 accepted 和 feedback 的 JSON 对象。",
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "accepted": { "type": "boolean" },
+            "feedback": { "type": "string" }
+          },
+          "required": ["accepted", "feedback"],
+          "additionalProperties": false,
+          "if": { "properties": { "accepted": { "const": true } } },
+          "then": { "properties": { "feedback": { "maxLength": 0 } } },
+          "else": { "properties": { "feedback": { "minLength": 1 } } }
+        }
+      }
+    },
+    {
+      "id": "accepted",
+      "type": "condition",
+      "position": { "x": 196, "y": 354 },
+      "data": { "label": "验收通过？", "field": "accepted", "maxReviewRounds": 3 }
+    },
+    {
+      "id": "checklist",
+      "type": "output",
+      "position": { "x": 85, "y": 490 },
+      "data": { "label": "通过验收的清单" }
+    }
+  ],
+  "edges": [
+    { "id": "brief-draft", "source": "brief", "target": "draft" },
+    { "id": "brief-review", "source": "brief", "target": "review" },
+    { "id": "draft-review", "source": "draft", "target": "review" },
+    { "id": "review-accepted", "source": "review", "target": "accepted" },
+    { "id": "accepted-checklist", "source": "accepted", "sourceHandle": "true", "target": "checklist" },
+    { "id": "accepted-revise", "source": "accepted", "sourceHandle": "false", "target": "draft" }
+  ]
+}

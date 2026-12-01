@@ -66,3 +66,36 @@ export const quickSummaryEn = {
     summary: { label: 'Summary' },
   },
 };
+
+export const trialLaunchChecklistEn = {
+  name: 'Trial Launch Checklist',
+  description: 'Review a checklist with a missing deadline against the launch notes. Automatically revise it after rejection and deliver it once it passes review.',
+  nodes: {
+    brief: {
+      label: 'Launch notes and draft',
+      defaultValue: [
+        'Launch notes',
+        '- Lin will send five trial invitations by Monday at 10:00.',
+        '- Zhou will check the demo environment by Tuesday at 16:00.',
+        '- Chen will summarize the first round of trial feedback by Wednesday at 12:00.',
+        '',
+        'Starter draft',
+        '- Send five trial invitations | Lin | Monday 10:00',
+        '- Check the demo environment | Zhou | To be filled in',
+        '- Summarize the first round of trial feedback | Chen | Wednesday 12:00',
+      ].join('\n'),
+    },
+    draft: {
+      label: 'Draft and revise',
+      role: 'Checklist writer',
+      systemPrompt: 'Return an English Markdown checklist with a task, owner, and deadline on each line. On the first round, format the starter draft and keep blanks and “To be filled in” as supplied so the reviewer can flag them. When you receive a previous draft and review feedback, address every item of feedback using the launch notes and preserve the correct details. Return only the full checklist each time.',
+    },
+    review: {
+      label: 'Review checklist',
+      role: 'Launch reviewer',
+      systemPrompt: 'Review the latest checklist from “Draft and revise” against the launch notes in “Launch notes and draft”. Verify every task, owner, and deadline. Reject missing, invented, or duplicate tasks and any incorrect or unfilled owner or deadline. When rejecting, set accepted to false and explain every needed change in English in feedback, using the facts from the notes. Set accepted to true only when all rows are complete and correct, and use an empty string for feedback in that case. Return only the JSON object with accepted and feedback.',
+    },
+    accepted: { label: 'Passed review?' },
+    checklist: { label: 'Approved checklist' },
+  },
+};

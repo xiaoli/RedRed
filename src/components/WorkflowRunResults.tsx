@@ -1,11 +1,24 @@
 import { ChevronRight } from 'lucide-react';
 import { useMessages } from '../lib/i18n';
-import type { WorkflowRun } from '../types';
+import type { WorkflowNodeAttempt, WorkflowRun } from '../types';
 import { AgentResultView } from './AgentResultView';
 import { RunStatusBadge } from './RunStatusBadge';
 
+function AttemptBadges({ attempt, showRound = true }: { attempt: WorkflowNodeAttempt; showRound?: boolean }) {
+  const { run, canvas } = useMessages();
+  const { reviewRound, selectedBranch, status } = attempt;
+  const branch = selectedBranch === 'false' && reviewRound ? canvas.revise : selectedBranch && canvas.branches[selectedBranch];
+  return (
+    <span className="flex shrink-0 flex-wrap items-center justify-end gap-x-2 gap-y-1 text-xs">
+      {showRound && reviewRound !== undefined && <span className="text-slate-600">{run.reviewRound(reviewRound)}</span>}
+      {branch && <span className="text-blue-700">{run.branch(branch)}</span>}
+      <RunStatusBadge status={status} />
+    </span>
+  );
+}
+
 export function WorkflowRunResults({ run }: { run: WorkflowRun }) {
-  const { run: text, canvas } = useMessages();
+  const { run: text } = useMessages();
   const complete = run.nodes.filter((node) => node.status === 'completed').length;
   const skipped = run.nodes.filter((node) => node.status === 'skipped').length;
   const hasOutput = run.nodes.some((node) => node.nodeType === 'output' && node.result);
@@ -25,23 +38,35 @@ export function WorkflowRunResults({ run }: { run: WorkflowRun }) {
       <ol className="space-y-2">
         {run.nodes.map((node) => (
           <li key={node.id} className="rounded-lg border border-slate-200 bg-white">
-            {node.result ? (
+            {node.result || !!node.previousAttempts?.length ? (
               <details open={node.nodeType === 'output' || node.id === fallback} className="group">
                 <summary className="flex cursor-pointer list-none items-center gap-2 rounded-lg px-3 py-2.5 text-sm font-medium text-slate-800 hover:bg-slate-50 [&::-webkit-details-marker]:hidden">
                   <ChevronRight aria-hidden="true" className="h-4 w-4 shrink-0 text-slate-500 group-open:rotate-90" />
                   <span className="min-w-0 flex-1 break-words">{node.label}</span>
-                  {node.selectedBranch && (
-                    <span className="shrink-0 text-xs text-blue-700">{text.branch(canvas.branches[node.selectedBranch])}</span>
-                  )}
-                  <RunStatusBadge status={node.status} />
+                  <AttemptBadges attempt={node} />
                 </summary>
-                <div className="px-3 pb-3"><AgentResultView result={node.result} /></div>
+                <div className="space-y-2 px-3 pb-3">
+                  {node.result && <AgentResultView result={node.result} />}
+                  {node.error && node.error !== run.error && <p className="break-words text-sm text-red-800">{node.error}</p>}
+                  {node.previousAttempts?.map((attempt) => (
+                    <details key={attempt.reviewRound} className="group/attempt rounded-md border border-slate-200">
+                      <summary className="flex cursor-pointer list-none items-center justify-between gap-2 p-2 text-xs font-medium text-slate-700 [&::-webkit-details-marker]:hidden">
+                        <span className="flex items-center gap-1.5">
+                          <ChevronRight aria-hidden="true" className="h-3.5 w-3.5 text-slate-500 group-open/attempt:rotate-90" />
+                          {text.reviewRound(attempt.reviewRound)}
+                        </span>
+                        <AttemptBadges attempt={attempt} showRound={false} />
+                      </summary>
+                      {attempt.result && <div className="px-2 pb-2"><AgentResultView result={attempt.result} /></div>}
+                    </details>
+                  ))}
+                </div>
               </details>
             ) : (
               <div className="space-y-2 px-3 py-2.5">
                 <div className="flex items-center justify-between gap-2 text-sm font-medium text-slate-800">
                   <span className="min-w-0 break-words">{node.label}</span>
-                  <RunStatusBadge status={node.status} />
+                  <AttemptBadges attempt={node} />
                 </div>
                 {node.error && <p role="alert" className="break-words text-sm text-red-800">{node.error}</p>}
               </div>

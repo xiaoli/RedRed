@@ -1,7 +1,8 @@
 import codeReview from '../../examples/code-review.workflow.json';
 import parallelNotes from '../../examples/parallel-notes.workflow.json';
 import quickSummary from '../../examples/quick-summary.workflow.json';
-import { codeReviewEn, parallelNotesEn, quickSummaryEn } from '../locales/workflowExamples.en';
+import trialLaunchChecklist from '../../examples/trial-launch-checklist.workflow.json';
+import { codeReviewEn, parallelNotesEn, quickSummaryEn, trialLaunchChecklistEn } from '../locales/workflowExamples.en';
 import type { Workflow } from '../types';
 import type { Locale } from './i18n';
 import { normalizeWorkflow } from './workflowFile';
@@ -20,11 +21,16 @@ function translateExample(workflow: Workflow, { name, description, nodes }: Exam
   });
 }
 
-const [notes, review, summary] = [parallelNotes, codeReview, quickSummary].map(normalizeWorkflow);
+const [notes, review, summary, checklist] = [parallelNotes, codeReview, quickSummary, trialLaunchChecklist].map(normalizeWorkflow);
 
 const examples: Record<Locale, Workflow[]> = {
-  en: [translateExample(notes, parallelNotesEn), translateExample(review, codeReviewEn), translateExample(summary, quickSummaryEn)],
-  'zh-CN': [notes, review, summary],
+  en: [
+    translateExample(notes, parallelNotesEn),
+    translateExample(review, codeReviewEn),
+    translateExample(summary, quickSummaryEn),
+    translateExample(checklist, trialLaunchChecklistEn),
+  ],
+  'zh-CN': [notes, review, summary, checklist],
 };
 
 export const meetingExampleId = notes.id;

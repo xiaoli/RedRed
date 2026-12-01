@@ -23,6 +23,7 @@ import { ConditionNode } from './nodes/ConditionNode';
 import { TextNode } from './nodes/TextNode';
 import { WorkspaceFrame } from './nodes/WorkspaceFrame';
 import { WorkflowHandoffEdge } from './WorkflowHandoffEdge';
+import { ReviewFeedbackEdge } from './ReviewFeedbackEdge';
 import { CanvasRunStatus } from './CanvasRunStatus';
 import { RunStatusBadge } from './RunStatusBadge';
 import { useLocaleStore, useMessages } from '../lib/i18n';
@@ -38,7 +39,7 @@ const nodeTypes = {
   agent: AgentNode, input: TextNode, output: TextNode, condition: ConditionNode,
   workflowFrame: WorkspaceFrame,
 };
-const edgeTypes = { handoff: WorkflowHandoffEdge };
+const edgeTypes = { handoff: WorkflowHandoffEdge, reviewFeedback: ReviewFeedbackEdge };
 const deleteKeys = ['Backspace', 'Delete'];
 const historyButton = 'inline-flex items-center gap-1.5 rounded px-2 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 disabled:hover:bg-transparent';
 const detailZoom = 0.58;
@@ -154,7 +155,11 @@ export function FlowEditor({ locked, historyBlocked, projectId, selection, selec
       className: detail ? undefined : 'workspace-detail-hidden',
       selected: editable && frameId(edge.workflow) === activeFrame && edgeSelection.has(edge.id),
       selectable: editable, deletable: editable, reconnectable: editable, focusable: editable,
-      style: branch ? (branch === edge.sourceHandle ? { stroke: '#2563eb', strokeWidth: 2 } : { opacity: 0.35 }) : undefined,
+      style: branch
+        ? (branch === edge.sourceHandle
+          ? { stroke: '#2563eb', strokeWidth: 2, ...edge.style }
+          : { ...edge.style, opacity: 0.35 })
+        : edge.style,
     };
   }), [graph, nodeRuns, locked, overview, expandedFrame, activeFrame, edgeSelection]);
 

@@ -17,8 +17,8 @@ import { useWorkflowRun } from './hooks/useWorkflowRun';
 import { createWorkflowRunRequest, exportWorkflow, importWorkflow, installCodeReviewExamplePlugin, listPlugins, syncProjectSchedules } from './lib/api';
 import { asError, errorText, useLocaleStore, useMessages, type Message } from './lib/i18n';
 import { codeReviewExampleId, meetingExampleId } from './lib/workflowExamples';
-import { createId } from './lib/workflowFile';
-import { compileProjectRun, validateLink } from './lib/workflowLinks';
+import { createId, maxWorkflowReviewRounds } from './lib/workflowFile';
+import { compileProjectRun, validateLink, workflowEntryNodes } from './lib/workflowLinks';
 import { examplesProjectId, frameId, personalProjectId, placementKey, type WorkspaceSelection } from './lib/workspaceLayout';
 import { getSelectedWorkflow, useWorkflowStore } from './stores/useWorkflowStore';
 import { useSystemStore } from './stores/useSystemStore';
@@ -99,14 +99,9 @@ function App() {
       placements,
       project.queue === 'priority',
     );
-    const incoming = new Set([
-      ...compiled.workflow.edges.map((edge) => edge.target),
-      ...compiled.options.handoffs.map((edge) => edge.target),
-    ]);
-    const inputs = Object.fromEntries(compiled.workflow.nodes.flatMap((node) => {
-      if ((node.type !== 'input' && node.type !== 'agent') || incoming.has(node.id)) return [];
+    const inputs = Object.fromEntries(workflowEntryNodes(compiled.workflow, compiled.options.handoffs).map((node) => {
       const fallback = node.type === 'input' ? node.data.defaultValue ?? '' : '';
-      return [[node.id, project.scheduleInputs[node.id] ?? fallback]];
+      return [node.id, project.scheduleInputs[node.id] ?? fallback];
     }));
     return [{
       projectId: project.id,
@@ -495,7 +490,7 @@ function App() {
                 />
               </label>
             )}
-            {selectedNode.type === 'condition' && (
+            {selectedNode.type === 'condition' && <>
               <label className="block space-y-1 text-sm font-medium text-gray-700">
                 <span>{nodeMessages.booleanField}</span>
                 <input
@@ -506,7 +501,24 @@ function App() {
                   className="w-full rounded-lg border border-gray-300 px-3 py-2 font-mono"
                 />
               </label>
-            )}
+              <label className="block space-y-1 text-sm font-medium text-gray-700">
+                <span>{nodeMessages.reviewRounds}</span>
+                <select
+                  value={selectedNode.data.maxReviewRounds ?? ''}
+                  disabled={isExample}
+                  onChange={(event) => updateNodeData(currentWorkflow.id, selectedNode.id, {
+                    maxReviewRounds: event.target.value === '' ? undefined : Number(event.target.value),
+                  }, propertyEditGroup.current)}
+                  className="w-full rounded-lg border border-gray-300 bg-white px-3 py-2"
+                >
+                  <option value="">{nodeMessages.noReviewLoop}</option>
+                  {Array.from({ length: maxWorkflowReviewRounds }, (_, index) => index + 1).map((count) =>
+                    <option key={count} value={count}>{count}</option>
+                  )}
+                </select>
+              </label>
+              {selectedNode.data.maxReviewRounds !== undefined && <p className="text-xs text-slate-600">{nodeMessages.reviewLoopHelp}</p>}
+            </>}
           </aside>
         )}
         {runTarget && (

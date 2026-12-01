@@ -3,6 +3,10 @@ defmodule RedRed.BackgroundRunTest do
 
   @moduletag :tmp_dir
   @meeting_example Path.expand("../../examples/parallel-notes.workflow.json", __DIR__)
+  @checklist_example Path.expand("../../examples/trial-launch-checklist.workflow.json", __DIR__)
+  @starter_checklist "- 发出 5 份试用邀请｜小林｜周一 10:00\n- 检查演示环境｜小周｜待填写\n- 汇总首批试用反馈｜小陈｜周三 12:00"
+  @approved_checklist String.replace(@starter_checklist, "待填写", "周二 16:00")
+  @review_feedback "演示环境检查缺少截止时间。请补上周二 16:00。"
 
   setup %{tmp_dir: directory} do
     start_supervised!({Task.Supervisor, name: RedRed.RunTasks})
@@ -815,6 +819,113 @@ defmodule RedRed.BackgroundRunTest do
     refute_received {:model_request, _, _}
   end
 
+  test "the checklist example revises a rejected draft and publishes the approved version" do
+    {server, _payload, id} = start_example(@checklist_example)
+    brief = reply_to_agent("draft", @starter_checklist)
+    assert brief =~ "周二 16:00"
+
+    failed_review = JSON.encode!(%{accepted: false, feedback: @review_feedback})
+    review_input = reply_to_agent("review", failed_review)
+    assert review_input =~ brief
+    assert review_input =~ @starter_checklist
+
+    revision_input = reply_to_agent("draft", @approved_checklist)
+    assert revision_input =~ brief
+    assert revision_input =~ "\nPrevious draft\n" <> @starter_checklist
+    assert revision_input =~ failed_review
+
+    approved_review = JSON.encode!(%{accepted: true, feedback: ""})
+    assert reply_to_agent("review", approved_review) =~ @approved_checklist
+
+    run = terminal_snapshot(server, id)
+    assert run["status"] == "completed"
+    assert node(run, "checklist")["result"]["output"] == @approved_checklist
+    assert node(run, "draft")["reviewRound"] == 2
+
+    assert [first_draft] = node(run, "draft")["previousAttempts"]
+    assert first_draft["reviewRound"] == 1
+    assert first_draft["result"]["output"] == @starter_checklist
+    assert [first_review] = node(run, "review")["previousAttempts"]
+    assert first_review["result"]["jsonOutput"]["feedback"] == @review_feedback
+    assert [%{"selectedBranch" => "false"}] = node(run, "accepted")["previousAttempts"]
+    assert node(run, "accepted")["selectedBranch"] == "true"
+    refute_received {:model_request, _, _}
+  end
+
+  test "the checklist example stops after three rejected drafts and retains the last review" do
+    {server, _payload, id} = start_example(@checklist_example)
+    failed_review = JSON.encode!(%{accepted: false, feedback: @review_feedback})
+
+    for round <- 1..3 do
+      draft = "#{@starter_checklist}\n\n第 #{round} 版"
+      reply_to_agent("draft", draft)
+      assert reply_to_agent("review", failed_review) =~ draft
+    end
+
+    run = terminal_snapshot(server, id)
+    assert run["status"] == "failed"
+    assert run["error"] =~ "after 3 rounds"
+    assert node(run, "accepted")["selectedBranch"] == "false"
+    assert node(run, "draft")["result"]["output"] =~ "第 3 版"
+    assert node(run, "review")["result"]["output"] == failed_review
+    assert Enum.map(node(run, "draft")["previousAttempts"], & &1["reviewRound"]) == [1, 2]
+    assert node(run, "checklist")["status"] == "skipped"
+    assert node(run, "checklist")["result"] == nil
+    refute_received {:model_request, _, _}
+  end
+
+  test "a run can be cancelled during revision and retains the preceding round" do
+    {server, _payload, id} = start_example(@checklist_example)
+    reply_to_agent("draft", @starter_checklist)
+    reply_to_agent("review", JSON.encode!(%{accepted: false, feedback: @review_feedback}))
+    assert_receive {:model_request, writer, %{"model" => "draft"}}, 1_000
+
+    assert %{body: true} = request(server, :post, "/v1/runs/#{id}/cancel")
+    run = terminal_snapshot(server, id)
+    assert run["status"] == "cancelled"
+    assert node(run, "draft")["status"] == "cancelled"
+    assert [%{"reviewRound" => 1}] = node(run, "draft")["previousAttempts"]
+    assert node(run, "checklist")["result"] == nil
+    send(writer, {:reply, @approved_checklist})
+    refute_receive {:model_request, _, _}, 100
+  end
+
+  test "a review requires an explicit round limit and one feedback edge to its drafting Agent" do
+    model = serve({ModelFixture, self()})
+    server = serve({RedRed.Router, "test-token"})
+    payload = example_payload(@checklist_example, model)
+    %{nodes: nodes, edges: edges} = payload.request
+
+    requests =
+      for rounds <- [nil, 0, 11, 2.5] do
+        updated_nodes =
+          Enum.map(nodes, fn
+            %{"id" => "accepted", "data" => data} = node ->
+              %{node | "data" => Map.put(data, "maxReviewRounds", rounds)}
+
+            node ->
+              node
+          end)
+
+        %{payload.request | nodes: updated_nodes}
+      end
+
+    missing_feedback = %{
+      payload.request
+      | edges: Enum.reject(edges, &(&1["id"] == "accepted-revise"))
+    }
+
+    extra_output = %{"source" => "draft", "target" => "checklist"}
+
+    for invalid <-
+          requests ++ [missing_feedback, %{payload.request | edges: [extra_output | edges]}] do
+      assert %{status: 422, body: %{"error" => "invalidWorkflow"}} =
+               request(server, :post, "/v1/runs", json: %{payload | request: invalid})
+    end
+
+    refute_received {:model_request, _, _}
+  end
+
   test "a project handoff sends one workflow output to the downstream input" do
     model = serve({ModelFixture, self()})
     server = serve({RedRed.Router, "test-token"})
@@ -974,11 +1085,23 @@ defmodule RedRed.BackgroundRunTest do
     refute_received {:model_request, _, _}
   end
 
-  defp start_meeting() do
+  defp start_meeting, do: start_example(@meeting_example)
+
+  defp start_example(file) do
     model = serve({ModelFixture, self()})
     server = serve({RedRed.Router, "test-token"})
+    payload = example_payload(file, model)
+    id = payload.run.id
+
+    assert %{status: 202, body: %{"id" => ^id}} =
+             request(server, :post, "/v1/runs", json: payload)
+
+    {server, payload, id}
+  end
+
+  defp example_payload(file, model) do
     id = "run-elixir-00000000000000000000000000000003"
-    example = File.read!(@meeting_example) |> JSON.decode!()
+    example = File.read!(file) |> JSON.decode!()
 
     nodes =
       Enum.map(example["nodes"], fn
@@ -989,16 +1112,17 @@ defmodule RedRed.BackgroundRunTest do
           node
       end)
 
-    payload = %{
+    %{
       run: %{id: id, workflowId: example["id"], workflowName: example["metadata"]["name"]},
       locale: "en",
       request: %{nodes: nodes, edges: example["edges"], inputs: %{}}
     }
+  end
 
-    assert %{status: 202, body: %{"id" => ^id}} =
-             request(server, :post, "/v1/runs", json: payload)
-
-    {server, payload, id}
+  defp reply_to_agent(model, output) do
+    assert_receive {:model_request, connection, %{"model" => ^model} = payload}, 1_000
+    send(connection, {:reply, output})
+    user_input(payload)
   end
 
   defp user_input(request), do: List.last(request["messages"])["content"]

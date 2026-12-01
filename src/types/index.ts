@@ -112,6 +112,7 @@ export interface ConditionNode {
   data: {
     label: string;
     field: string;
+    maxReviewRounds?: number;
   };
 }
 
@@ -175,16 +176,21 @@ export interface AgentResult {
 export type RunStatus = 'running' | 'completed' | 'failed' | 'cancelled' | 'interrupted';
 export type NodeStatus = RunStatus | 'waiting' | 'skipped';
 
-export interface WorkflowNodeRun {
-  id: string;
-  label: string;
-  nodeType: WorkflowNode['type'];
+export interface WorkflowNodeAttempt {
   status: NodeStatus;
   startedAt: number | null;
   finishedAt: number | null;
   result: AgentResult | null;
-  selectedBranch?: ConditionBranch;
+  selectedBranch?: ConditionBranch | null;
   error: string | null;
+  reviewRound?: number;
+}
+
+export interface WorkflowNodeRun extends WorkflowNodeAttempt {
+  id: string;
+  label: string;
+  nodeType: WorkflowNode['type'];
+  previousAttempts?: (WorkflowNodeAttempt & { reviewRound: number })[];
 }
 
 export interface WorkflowRunSummary {
