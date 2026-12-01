@@ -3,6 +3,8 @@ defmodule RedRed.Workflow do
   alias RedRed.Workflow.Graph
 
   @max_parallel_nodes 4
+  @max_reference_bytes 16 * 1024
+  @max_agent_knowledge_bytes 32 * 1024
 
   def valid_id?(id), do: is_binary(id) and Regex.match?(~r/\Arun-elixir-[0-9a-f]{32}\z/, id)
 
@@ -17,7 +19,9 @@ defmodule RedRed.Workflow do
       when is_binary(workflow_id) and is_binary(name) and is_list(nodes) and is_list(edges) and
              is_map(inputs) and locale in ["en", "zh-CN"] do
     with true <- valid_id?(id),
-         true <- nodes != [] and Enum.all?(nodes, &valid_node?/1),
+         knowledge_error when is_nil(knowledge_error) or is_binary(knowledge_error) <-
+           request["knowledgeError"],
+         true <- nodes != [] and Enum.all?(nodes, &valid_node?(&1, knowledge_error)),
          handoffs when is_nil(handoffs) or is_list(handoffs) <- request["handoffs"],
          priorities when is_nil(priorities) or is_map(priorities) <- request["priorities"],
          priorities = priorities || %{},
@@ -36,7 +40,13 @@ defmodule RedRed.Workflow do
         "error" => nil
       }
 
-      plan = graph |> Map.put(:inputs, inputs) |> Map.put(:priorities, priorities)
+      plan =
+        Map.merge(graph, %{
+          inputs: inputs,
+          priorities: priorities,
+          knowledge_error: knowledge_error
+        })
+
       {:ok, run, plan, locale}
     else
       _ -> :error
@@ -44,6 +54,10 @@ defmodule RedRed.Workflow do
   end
 
   def prepare(_, _), do: :error
+
+  def execute(id, %{knowledge_error: error}, _locale) when is_binary(error) do
+    persist(id, &finish(&1, "failed", error))
+  end
 
   def execute(id, graph, locale) do
     state = %{
@@ -82,27 +96,57 @@ defmodule RedRed.Workflow do
     %{run | "nodes" => nodes, "status" => status, "finishedAt" => time, "error" => error}
   end
 
-  defp valid_node?(%{"id" => id, "type" => type, "data" => %{"label" => label} = data})
+  defp valid_node?(
+         %{"id" => id, "type" => type, "data" => %{"label" => label} = data},
+         knowledge_error
+       )
        when is_binary(id) and is_binary(label) do
-    String.trim(id) != "" and valid_data?(type, data)
+    String.trim(id) != "" and valid_data?(type, data, knowledge_error)
   end
 
-  defp valid_node?(_), do: false
+  defp valid_node?(_, _), do: false
 
-  defp valid_data?("agent", data) do
-    data["pluginIds"] in [nil, []] and data["knowledgeIds"] in [nil, []] and
-      (is_nil(data["outputSchema"]) or is_map(data["outputSchema"]))
+  defp valid_data?("agent", data, knowledge_error) do
+    data["pluginIds"] in [nil, []] and
+      (is_nil(data["outputSchema"]) or is_map(data["outputSchema"])) and
+      valid_knowledge?(data["knowledgeIds"], data["knowledgeReferences"], knowledge_error)
   end
 
-  defp valid_data?("input", data),
+  defp valid_data?("input", data, _knowledge_error),
     do: is_nil(data["defaultValue"]) or is_binary(data["defaultValue"])
 
-  defp valid_data?("output", _), do: true
+  defp valid_data?("output", _, _knowledge_error), do: true
 
-  defp valid_data?("condition", %{"field" => field}) when is_binary(field),
+  defp valid_data?("condition", %{"field" => field}, _knowledge_error) when is_binary(field),
     do: String.trim(field) != ""
 
-  defp valid_data?(_, _), do: false
+  defp valid_data?(_, _, _), do: false
+
+  defp valid_knowledge?(ids, references, _) when ids in [nil, []],
+    do: references in [nil, []]
+
+  defp valid_knowledge?(ids, references, error) when is_list(ids) and is_binary(error),
+    do: Enum.all?(ids, &is_binary/1) and references in [nil, []]
+
+  defp valid_knowledge?(ids, references, nil) when is_list(ids) and is_list(references) do
+    Enum.all?(ids, &is_binary/1) and length(Enum.uniq(ids)) == length(references) and
+      valid_references?(references)
+  end
+
+  defp valid_knowledge?(_, _, _), do: false
+
+  defp valid_references?(references) do
+    Enum.reduce_while(references, 0, fn
+      %{"name" => name, "content" => content} = reference, bytes
+      when map_size(reference) == 2 and is_binary(name) and is_binary(content) and
+             byte_size(content) <= @max_reference_bytes and
+             bytes + byte_size(content) <= @max_agent_knowledge_bytes ->
+        {:cont, bytes + byte_size(content)}
+
+      _, _ ->
+        {:halt, :error}
+    end) != :error
+  end
 
   defp valid_priority?({id, priority}, nodes),
     do: priority in [0, 1, 2] and is_map_key(nodes, id)

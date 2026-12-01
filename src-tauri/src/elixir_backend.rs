@@ -2,11 +2,11 @@ use crate::{
     history,
     locale::Locale,
     project_schedule::SCHEDULE_FILE,
-    workflow::{RunIdentity, RunTrigger, WorkflowRun},
+    workflow::{RunIdentity, RunTrigger, WorkflowRequest, WorkflowRun},
 };
 use hmac::{Hmac, Mac};
 use reqwest::{redirect::Policy, Client, Method, StatusCode};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 use sha2::Sha256;
 use std::{
@@ -294,11 +294,16 @@ impl Backend {
 
     pub(crate) async fn start_run(
         &self,
+        directory: &Path,
         run: &RunIdentity,
-        request: &impl Serialize,
+        request: &WorkflowRequest,
         locale: Locale,
         trigger: RunTrigger,
     ) -> Result<WorkflowRun, Error> {
+        if !request.supports_elixir() {
+            return Err(Error::Response(json!({ "error": "unsupportedWorkflow" })));
+        }
+        let request = request.elixir_request(directory, locale);
         let mut payload = json!({ "run": run, "request": request, "locale": locale });
         let path = match trigger {
             RunTrigger::Manual => "/v1/runs",

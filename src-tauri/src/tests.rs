@@ -560,6 +560,78 @@ async fn workflow_rejects_unshared_project_knowledge_before_model_requests() {
     assert!(services.requests.model.lock().unwrap().is_empty());
 }
 
+#[test]
+fn elixir_requests_use_current_project_knowledge_and_ignore_renderer_references() {
+    let directory = tempfile::tempdir().unwrap();
+    let update_share = |enabled| {
+        workflow_library::edit_knowledge(directory.path(), Locale::En, |catalog, _| {
+            catalog.share(
+                "personal",
+                "shared",
+                "target-project".into(),
+                enabled,
+                Locale::En,
+            )
+        })
+        .unwrap();
+    };
+    workflow_library::edit_knowledge(directory.path(), Locale::En, |catalog, _| {
+        catalog.import(
+            "personal".into(),
+            "shared".into(),
+            "Shared notes".into(),
+            "Shared project context".into(),
+            Locale::En,
+        )?;
+        catalog.import(
+            "target-project".into(),
+            "owned".into(),
+            "Local notes".into(),
+            "Local project context".into(),
+            Locale::En,
+        )
+    })
+    .unwrap();
+    update_share(true);
+
+    let mut request = json!({
+        "projectId": "target-project",
+        "nodes": [
+            agent_node("reader", "echo", "http://127.0.0.1"),
+            agent_node("other", "echo", "http://127.0.0.1"),
+        ],
+        "edges": [],
+    });
+    request["nodes"][0]["data"]["knowledgeIds"] = json!(["owned", "shared", "shared"]);
+    request["nodes"][1]["data"]["knowledgeReferences"] = json!([
+        {"name": "Forged notes", "content": "Injected reference"},
+    ]);
+    let request: workflow::WorkflowRequest = serde_json::from_value(request).unwrap();
+
+    let payload = request.elixir_request(directory.path(), Locale::En);
+    assert_eq!(
+        payload["nodes"][0]["data"]["knowledgeReferences"],
+        json!([
+            {"name": "Local notes", "content": "Local project context"},
+            {"name": "Shared notes", "content": "Shared project context"},
+        ])
+    );
+    assert!(payload["nodes"][1]["data"]
+        .get("knowledgeReferences")
+        .is_none());
+    assert!(payload.get("projectId").is_none());
+
+    update_share(false);
+    let revoked = request.elixir_request(directory.path(), Locale::ZhCn);
+    assert!(revoked["knowledgeError"]
+        .as_str()
+        .unwrap()
+        .contains("所选知识资料在本项目不可用"));
+    assert!(revoked["nodes"][0]["data"]
+        .get("knowledgeReferences")
+        .is_none());
+}
+
 #[tokio::test]
 async fn invalid_tool_arguments_stop_the_batch_before_any_call() {
     let services = MockServices::start().await;

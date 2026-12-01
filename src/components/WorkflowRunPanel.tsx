@@ -51,7 +51,7 @@ export function WorkflowRunPanel({ workflow, execution, onClose, visible, fileBu
   const running = run?.status === 'running';
   const meetingExample = !!example && workflow.id === meetingExampleId;
   const projectUsesDesktop = projectRun && workflow.nodes.some((node) =>
-    node.type === 'agent' && (node.data.pluginIds?.length || node.data.knowledgeIds?.length)
+    node.type === 'agent' && node.data.pluginIds?.length
   );
   const background = (projectRun && !projectUsesDesktop) || meetingExample
     ? 'preferred'

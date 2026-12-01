@@ -115,10 +115,11 @@ export function startElixirWorkflow(
   inputs: Record<string, string>,
   allowDesktopFallback: boolean,
   options?: WorkflowRunOptions,
+  projectId?: string,
 ) {
   return invoke<WorkflowRun | null>('start_elixir_run', {
     run: { id: runId, workflowId: workflow.id, workflowName: workflow.metadata.name },
-    request: createWorkflowRunRequest(workflow, inputs, options),
+    request: { ...createWorkflowRunRequest(workflow, inputs, options), projectId },
     locale: getLocale(),
     allowDesktopFallback,
   });

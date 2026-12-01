@@ -86,6 +86,7 @@ export function useWorkflowRun() {
           inputs,
           background === 'preferred',
           options,
+          projectId,
         );
         if (snapshot) {
           setRun(snapshot);

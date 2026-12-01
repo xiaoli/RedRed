@@ -6,6 +6,7 @@ use crate::{
 };
 use futures_util::{stream::FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::Path,
@@ -26,18 +27,47 @@ pub struct WorkflowRequest {
     pub(crate) handoffs: Vec<Edge>,
     #[serde(default)]
     pub(crate) priorities: HashMap<String, u8>,
-    #[serde(rename = "projectId")]
+    #[serde(skip_serializing)]
     pub(crate) project_id: Option<String>,
 }
 
 impl WorkflowRequest {
     pub(crate) fn supports_elixir(&self) -> bool {
         self.nodes.iter().all(|node| match &node.kind {
-            NodeKind::Agent { config, .. } => {
-                config.plugin_ids.is_empty() && config.knowledge_ids.is_empty()
-            }
+            NodeKind::Agent { config, .. } => config.plugin_ids.is_empty(),
             _ => true,
         })
+    }
+
+    fn read_knowledge(&self, directory: &Path, locale: Locale) -> Result<Catalog, String> {
+        if self.nodes.iter().any(|node| {
+            matches!(&node.kind, NodeKind::Agent { config, .. } if !config.knowledge_ids.is_empty())
+        }) {
+            workflow_library::read_knowledge(directory, locale)
+        } else {
+            Ok(Catalog::default())
+        }
+    }
+
+    pub(crate) fn elixir_request(&self, directory: &Path, locale: Locale) -> Value {
+        let mut request = json!(self);
+        let result = self.read_knowledge(directory, locale).and_then(|catalog| {
+            let references = prepare_knowledge(self, &catalog, locale)?;
+            let nodes = request["nodes"]
+                .as_array_mut()
+                .expect("serialized workflow nodes");
+            // Retain the selections so older releases reject workflows that require references.
+            for (node, references) in nodes.iter_mut().zip(references) {
+                if !references.is_empty() {
+                    node["data"]["knowledgeReferences"] = json!(references);
+                }
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            request["knowledgeError"] = json!(error);
+        }
+        request
     }
 }
 
@@ -608,13 +638,7 @@ pub async fn execute(
     }
 
     let prepared = schedule(request, locale).and_then(|schedule| {
-        let catalog = if request.nodes.iter().any(|node| {
-            matches!(&node.kind, NodeKind::Agent { config, .. } if !config.knowledge_ids.is_empty())
-        }) {
-            workflow_library::read_knowledge(directory, locale)?
-        } else {
-            Catalog::default()
-        };
+        let catalog = request.read_knowledge(directory, locale)?;
         let plugins = resolve_plugins(request, &directory.join("plugins"), locale)?;
         Ok((schedule, plugins, catalog))
     });

@@ -250,7 +250,13 @@ async fn dispatch(
             };
             let identity = trigger.identity(elixir_id, &plan);
             match backend
-                .start_run(&identity, &plan.request, plan.locale, trigger.source())
+                .start_run(
+                    &directory,
+                    &identity,
+                    &plan.request,
+                    plan.locale,
+                    trigger.source(),
+                )
                 .await
             {
                 Ok(run) => {

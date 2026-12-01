@@ -212,10 +212,11 @@ async fn test_model_connection(
 
 #[tauri::command]
 async fn start_elixir_run(
+    app: AppHandle,
     backend: State<'_, ElixirService>,
     active: State<'_, ActiveWorkflow>,
     run: workflow::RunIdentity,
-    request: Value,
+    request: workflow::WorkflowRequest,
     locale: Locale,
     allow_desktop_fallback: bool,
 ) -> Result<Option<workflow::WorkflowRun>, String> {
@@ -235,7 +236,13 @@ async fn start_elixir_run(
     let result = match backend.required().await {
         Ok(backend) => {
             let result = backend
-                .start_run(&run, &request, locale, workflow::RunTrigger::Manual)
+                .start_run(
+                    &app_data_directory(&app)?,
+                    &run,
+                    &request,
+                    locale,
+                    workflow::RunTrigger::Manual,
+                )
                 .await;
             // A lost response can leave the project running in Elixir.
             if let Some(guard) = guard.filter(|_| match &result {
