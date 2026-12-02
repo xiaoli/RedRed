@@ -156,6 +156,23 @@ defmodule RedRed.Router do
     respond(conn, Runs.get(id))
   end
 
+  post "/v1/runs/:id/resume" do
+    case conn.body_params do
+      %{
+        "attempt" => attempt,
+        "providers" => providers,
+        "toolsConfirmed" => confirmed,
+        "locale" => locale
+      }
+      when is_integer(attempt) and attempt >= 0 and is_map(providers) and is_boolean(confirmed) and
+             locale in ["en", "zh-CN"] ->
+        respond(conn, Runs.resume(id, attempt, providers, confirmed, locale), 202)
+
+      _ ->
+        respond(conn, {:error, :invalid_workflow})
+    end
+  end
+
   post "/v1/runs/:id/cancel" do
     respond(conn, Runs.cancel(id))
   end
@@ -245,6 +262,14 @@ defmodule RedRed.Router do
   defp respond(conn, {:error, :not_found}, _status), do: reply(conn, 404, %{error: "notFound"})
   defp respond(conn, {:error, :running}, _status), do: reply(conn, 409, %{error: "running"})
   defp respond(conn, {:error, :busy}, _status), do: reply(conn, 409, %{error: "busy"})
+
+  defp respond(conn, {:error, :not_resumable}, _status),
+    do: reply(conn, 409, %{error: "notResumable"})
+
+  defp respond(conn, {:error, :stale_run}, _status), do: reply(conn, 409, %{error: "staleRun"})
+
+  defp respond(conn, {:error, :confirm_tools}, _status),
+    do: reply(conn, 409, %{error: "confirmTools"})
 
   defp respond(conn, {:error, :invalid_workspace}, _status),
     do: reply(conn, 422, %{error: "invalidWorkspace"})

@@ -2,7 +2,7 @@ import {
   AlertCircle, CheckCircle2, Circle, CircleMinus, CircleStop, Loader2, SkipForward,
 } from 'lucide-react';
 import { useMessages } from '../lib/i18n';
-import type { NodeStatus } from '../types';
+import type { NodeStatus, WorkflowNodeRun } from '../types';
 
 const statuses = {
   waiting: { Icon: Circle, color: 'bg-slate-100 text-slate-600' },
@@ -12,9 +12,17 @@ const statuses = {
   cancelled: { Icon: CircleStop, color: 'bg-amber-50 text-amber-800' },
   skipped: { Icon: SkipForward, color: 'bg-slate-100 text-slate-600' },
   interrupted: { Icon: CircleMinus, color: 'bg-amber-50 text-amber-800' },
+  notRun: { Icon: Circle, color: 'bg-slate-100 text-slate-600' },
+  reused: { Icon: CheckCircle2, color: 'bg-emerald-50 text-emerald-700' },
 };
 
-export function RunStatusBadge({ status }: { status: NodeStatus }) {
+export function nodeDisplayStatus(node: Pick<WorkflowNodeRun, 'status' | 'branchSkipped' | 'reused'>) {
+  if (node.status === 'completed' && node.reused) return 'reused';
+  if (node.status === 'skipped' && node.branchSkipped === false) return 'notRun';
+  return node.status;
+}
+
+export function RunStatusBadge({ status }: { status: NodeStatus | 'notRun' | 'reused' }) {
   const { run } = useMessages();
   const { Icon, color } = statuses[status];
   return (

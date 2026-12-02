@@ -501,6 +501,14 @@ defmodule RedRed.BackgroundRunTest do
     assert %{"type" => "schedule", "scheduledAt" => scheduled_at} = run["trigger"]
     assert is_integer(scheduled_at)
     assert Enum.map(run["nodes"], & &1["status"]) == ["skipped", "skipped"]
+
+    assert %{status: 422, body: %{"message" => message}} =
+             request(server, :post, "/v1/runs/#{run["id"]}/resume",
+               json: resume_payload(0, model)
+             )
+
+    assert message =~ "A selected knowledge document is unavailable in this project."
+    assert terminal_snapshot(server, run["id"])["resume"]["attempt"] == 0
     refute_received {:model_request, _, _}
   end
 
@@ -693,6 +701,7 @@ defmodule RedRed.BackgroundRunTest do
     run = terminal_snapshot(server, id)
     assert run["status"] == "failed"
     assert run["error"] =~ "Invalid arguments for tool “notes/modern/format_note”"
+    assert run["resume"]["toolNodes"] == []
     refute_received {:tool_request, _, _, _, _, _}
     refute_received {:model_request, _, _}
   end
@@ -707,6 +716,11 @@ defmodule RedRed.BackgroundRunTest do
     run = terminal_snapshot(server, id)
     assert run["status"] == "failed"
     assert run["error"] =~ "notes/modern/format_note"
+    assert run["resume"]["toolNodes"] == ["Reviewer"]
+
+    assert %{status: 409, body: %{"error" => "confirmTools"}} =
+             request(server, :post, "/v1/runs/#{id}/resume", json: resume_payload(0, nil))
+
     refute_receive {:tool_request, _, _, _, _, _}, 300
   end
 
@@ -798,6 +812,73 @@ defmodule RedRed.BackgroundRunTest do
     refute_received {:model_request, _, _}
   end
 
+  test "resume preserves completed branches and continues through a project handoff",
+       %{tmp_dir: directory} do
+    model = serve({ModelFixture, self()})
+    server = serve({RedRed.Router, "test-token"})
+    payload = example_payload(@meeting_example, model <> "?key=fixture-url-token")
+    id = payload.run.id
+
+    nodes =
+      Enum.map(payload.request.nodes, fn
+        %{"type" => "agent", "data" => data} = node ->
+          %{node | "data" => Map.put(data, "apiKey", "fixture-original-key")}
+
+        node ->
+          node
+      end)
+
+    run_request =
+      Map.merge(payload.request, %{
+        nodes: nodes ++ [project_input("handoff", "Handoff"), project_output("final", "Final")],
+        edges: payload.request.edges ++ [%{source: "handoff", target: "final"}],
+        handoffs: [%{source: "summary", target: "handoff"}]
+      })
+
+    assert %{status: 202} =
+             request(server, :post, "/v1/runs", json: %{payload | request: run_request})
+
+    reply_to_agent("decisions", "Keep the release date")
+    reply_to_agent("actions", ~s({"has_action_items":false,"action_items":[]}))
+    assert_receive {:model_request, combine, %{"model" => "combine"} = original}, 1_000
+    send(combine, {:reject, 503})
+
+    failed = terminal_snapshot(server, id)
+    assert failed["status"] == "failed"
+    assert node(failed, "checklist")["branchSkipped"]
+    assert failed["resume"] == %{"attempt" => 0, "providerIds" => ["fixture"], "toolNodes" => []}
+    refute Map.has_key?(failed, "checkpoint")
+    assert %{body: %{"runs" => [summary]}} = request(server, :get, "/v1/runs")
+    refute Map.has_key?(summary, "checkpoint")
+
+    saved = File.read!(Path.join(directory, id <> ".json"))
+    refute saved =~ "fixture-original-key"
+    refute saved =~ "fixture-url-token"
+
+    assert %{status: 422} =
+             request(server, :post, "/v1/runs/#{id}/resume", json: resume_payload(0, nil))
+
+    resume = resume_payload(0, model)
+
+    assert %{status: 202, body: %{"id" => ^id, "resumeCount" => 1}} =
+             request(server, :post, "/v1/runs/#{id}/resume", json: resume)
+
+    assert_receive {:model_request, continued, ^original}, 1_000
+    assert %{status: 409} = request(server, :post, "/v1/runs/#{id}/resume", json: resume)
+    send(continued, {:reply, "Combined notes"})
+
+    completed = terminal_snapshot(server, id)
+    assert completed["status"] == "completed"
+    assert node(completed, "decisions") == Map.put(node(failed, "decisions"), "reused", true)
+    assert node(completed, "checklist") == node(failed, "checklist")
+
+    assert [%{"status" => "failed", "error" => _}] =
+             node(completed, "combine")["previousAttempts"]
+
+    assert node(completed, "final")["result"]["output"] == "Combined notes"
+    refute_received {:model_request, _, _}
+  end
+
   test "a reopened meeting run can cancel both active branches" do
     {server, _payload, id} = start_meeting()
 
@@ -864,6 +945,7 @@ defmodule RedRed.BackgroundRunTest do
 
     run = terminal_snapshot(server, id)
     assert run["status"] == "failed"
+    assert run["resume"] == nil
     assert run["error"] =~ "after 3 rounds"
     assert node(run, "accepted")["selectedBranch"] == "false"
     assert node(run, "draft")["result"]["output"] =~ "第 3 版"
@@ -871,6 +953,116 @@ defmodule RedRed.BackgroundRunTest do
     assert Enum.map(node(run, "draft")["previousAttempts"], & &1["reviewRound"]) == [1, 2]
     assert node(run, "checklist")["status"] == "skipped"
     assert node(run, "checklist")["result"] == nil
+    refute_received {:model_request, _, _}
+  end
+
+  test "a reopened runtime continues the same review round with its rejected draft and feedback",
+       %{tmp_dir: directory} do
+    model = serve({ModelFixture, self()})
+    server = serve({RedRed.Router, "test-token"})
+    payload = example_payload(@checklist_example, model)
+    id = payload.run.id
+    assert %{status: 202} = request(server, :post, "/v1/runs", json: payload)
+
+    reply_to_agent("draft", @starter_checklist)
+    feedback = JSON.encode!(%{accepted: false, feedback: @review_feedback})
+    reply_to_agent("review", feedback)
+    assert_receive {:model_request, interrupted, %{"model" => "draft"} = original}, 1_000
+
+    stop_supervised!(RedRed.Runs)
+    stop_supervised!(RedRed.RunTasks)
+    start_supervised!({Task.Supervisor, name: RedRed.RunTasks})
+    start_supervised!({RedRed.Runs, {directory, Path.join(directory, "legacy-runs")}})
+    send(interrupted, {:reply, "Interrupted output"})
+
+    run = terminal_snapshot(server, id)
+    assert run["status"] == "interrupted"
+    assert node(run, "draft")["reviewRound"] == 2
+    assert node(run, "draft")["status"] == "interrupted"
+
+    assert %{status: 202} =
+             request(server, :post, "/v1/runs/#{id}/resume", json: resume_payload(0, model))
+
+    assert_receive {:model_request, continued, ^original}, 1_000
+    send(continued, {:reply, @approved_checklist})
+    assert reply_to_agent("review", ~s({"accepted":true,"feedback":""})) =~ @approved_checklist
+
+    completed = terminal_snapshot(server, id)
+    assert completed["status"] == "completed"
+    assert node(completed, "checklist")["result"]["output"] == @approved_checklist
+    assert node(completed, "draft")["reviewRound"] == 2
+
+    assert [
+             %{"status" => "completed", "reviewRound" => 1},
+             %{"status" => "interrupted", "reviewRound" => 2}
+           ] =
+             node(completed, "draft")["previousAttempts"]
+
+    refute_received {:model_request, _, _}
+  end
+
+  test "a resumed reviewer can return a saved draft and a later resume reuses its approval" do
+    model = serve({ModelFixture, self()})
+    server = serve({RedRed.Router, "test-token"})
+    payload = example_payload(@checklist_example, model)
+    id = payload.run.id
+
+    nodes =
+      Enum.map(payload.request.nodes, fn
+        %{"id" => "draft"} = node -> put_in(node, ["data", "providerId"], "writer-fixture")
+        node -> node
+      end)
+
+    request_data = %{
+      payload.request
+      | nodes: nodes ++ [project_agent("finalize", "Finalize", model)],
+        edges:
+          payload.request.edges ++
+            [%{source: "accepted", target: "finalize", sourceHandle: "true"}]
+    }
+
+    assert %{status: 202} =
+             request(server, :post, "/v1/runs", json: %{payload | request: request_data})
+
+    reply_to_agent("draft", @starter_checklist)
+    assert_receive {:model_request, reviewer, %{"model" => "review"} = first_review}, 1_000
+    send(reviewer, {:reject, 503})
+
+    failed = terminal_snapshot(server, id)
+    assert failed["status"] == "failed"
+    assert Enum.sort(failed["resume"]["providerIds"]) == ["fixture", "writer-fixture"]
+    resume = resume_payload(0, model)
+    resume = put_in(resume.providers[:"writer-fixture"], resume.providers.fixture)
+
+    assert %{status: 202} = request(server, :post, "/v1/runs/#{id}/resume", json: resume)
+    assert_receive {:model_request, retried_review, ^first_review}, 1_000
+    feedback = JSON.encode!(%{accepted: false, feedback: @review_feedback})
+    send(retried_review, {:reply, feedback})
+    assert reply_to_agent("draft", @approved_checklist) =~ feedback
+    reply_to_agent("review", ~s({"accepted":true,"feedback":""}))
+
+    assert_receive {:model_request, finalize, %{"model" => "finalize"} = accepted}, 1_000
+    assert user_input(accepted) == @approved_checklist
+    send(finalize, {:reject, 503})
+
+    failed = terminal_snapshot(server, id)
+    assert failed["resume"]["attempt"] == 1
+    assert failed["resume"]["providerIds"] == ["fixture"]
+    assert node(failed, "draft")["reviewRound"] == 2
+    refute node(failed, "draft")["reused"]
+
+    assert %{status: 409, body: %{"error" => "staleRun"}} =
+             request(server, :post, "/v1/runs/#{id}/resume", json: resume)
+
+    assert %{status: 202} =
+             request(server, :post, "/v1/runs/#{id}/resume", json: resume_payload(1, model))
+
+    assert_receive {:model_request, continued, ^accepted}, 1_000
+    send(continued, {:reply, "Final artifact"})
+    completed = terminal_snapshot(server, id)
+    assert completed["status"] == "completed"
+    assert node(completed, "draft")["reused"]
+    assert node(completed, "finalize")["result"]["output"] == "Final artifact"
     refute_received {:model_request, _, _}
   end
 
@@ -1106,7 +1298,8 @@ defmodule RedRed.BackgroundRunTest do
     nodes =
       Enum.map(example["nodes"], fn
         %{"type" => "agent", "id" => node_id, "data" => data} = node ->
-          %{node | "data" => Map.merge(data, %{"baseUrl" => model, "modelId" => node_id})}
+          config = %{"baseUrl" => model, "modelId" => node_id, "providerId" => "fixture"}
+          %{node | "data" => Map.merge(data, config)}
 
         node ->
           node
@@ -1135,7 +1328,7 @@ defmodule RedRed.BackgroundRunTest do
     %{
       id: id,
       type: "agent",
-      data: %{label: label, modelId: id, baseUrl: model}
+      data: %{label: label, modelId: id, baseUrl: model, providerId: "fixture"}
     }
   end
 
@@ -1262,6 +1455,13 @@ defmodule RedRed.BackgroundRunTest do
       [url: server <> path, method: method, auth: {:bearer, "test-token"}, retry: false] ++
         options
     )
+  end
+
+  defp resume_payload(attempt, base_url) do
+    providers =
+      if base_url, do: %{fixture: %{baseUrl: base_url, apiKey: "fixture-current-key"}}, else: %{}
+
+    %{attempt: attempt, providers: providers, toolsConfirmed: false, locale: "en"}
   end
 
   defp terminal_snapshot(server, id, attempts \\ 30)

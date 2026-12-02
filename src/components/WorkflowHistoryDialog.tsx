@@ -5,14 +5,14 @@ import { asError, errorText, useLocaleStore, useMessages, type Locale } from '..
 import type { WorkflowRun, WorkflowRunHistory } from '../types';
 import { LanguageSelect } from './LanguageSelect';
 import { RunStatusBadge } from './RunStatusBadge';
-import { WorkflowRunResults } from './WorkflowRunResults';
+import { WorkflowRunResults, type ResumeRun } from './WorkflowRunResults';
 
 const dateFormats: Record<Locale, Intl.DateTimeFormat> = {
   en: new Intl.DateTimeFormat('en', { dateStyle: 'medium', timeStyle: 'medium' }),
   'zh-CN': new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'medium' }),
 };
 
-function RunDetail({ id, liveRun }: { id: string; liveRun: WorkflowRun | null }) {
+function RunDetail({ id, liveRun, onResume }: { id: string; liveRun: WorkflowRun | null; onResume: ResumeRun }) {
   const messages = useMessages();
   const dateFormat = useLocaleStore((state) => dateFormats[state.locale]);
   const [saved, setSaved] = useState<WorkflowRun | null>(null);
@@ -54,9 +54,10 @@ function RunDetail({ id, liveRun }: { id: string; liveRun: WorkflowRun | null })
               ? messages.history.scheduledFor(dateFormat.format(run.trigger.scheduledAt))
               : messages.history.manualTrigger}
           </p>
+          {!!run.resumeCount && <p className="mt-1 text-xs text-slate-600">{messages.history.resumed(run.resumeCount)}</p>}
         </header>
         {error && !liveRun && <p role="alert" className="text-sm text-red-800">{messages.history.detailError(errorText(error, messages))}</p>}
-        <WorkflowRunResults key={run.id} run={run} />
+        <WorkflowRunResults key={run.id} run={run} onResume={onResume} />
       </div>
     );
   }
@@ -65,7 +66,7 @@ function RunDetail({ id, liveRun }: { id: string; liveRun: WorkflowRun | null })
     : <p role="status" className="text-sm text-slate-600">{messages.history.loadingDetail}</p>;
 }
 
-export function WorkflowHistoryDialog({ liveRun, onClose }: { liveRun: WorkflowRun | null; onClose: () => void }) {
+export function WorkflowHistoryDialog({ liveRun, onResume, onClose }: { liveRun: WorkflowRun | null; onResume: ResumeRun; onClose: () => void }) {
   const messages = useMessages();
   const { common, history: text } = messages;
   const dateFormat = useLocaleStore((state) => dateFormats[state.locale]);
@@ -200,7 +201,7 @@ export function WorkflowHistoryDialog({ liveRun, onClose }: { liveRun: WorkflowR
             </ul>
             <div className="flex min-w-0 flex-1 flex-col">
               <div className="min-h-0 flex-1 overflow-y-auto p-5">
-                {id && <RunDetail key={id} id={id} liveRun={selectedLiveRun} />}
+                {id && <RunDetail key={id} id={id} liveRun={selectedLiveRun} onResume={onResume} />}
               </div>
               {id && running && (
                 <footer className="flex justify-end border-t border-slate-200 px-5 py-3">

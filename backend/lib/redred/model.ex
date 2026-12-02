@@ -83,7 +83,7 @@ defmodule RedRed.Model do
     end) != :error
   end
 
-  def run_agent(config, input, {skills, connections}, locale) do
+  def run_agent(config, input, {skills, connections}, locale, before_tools \\ fn -> :ok end) do
     schema = config["outputSchema"]
 
     with {:ok, validator} <- build_validator(schema),
@@ -97,7 +97,7 @@ defmodule RedRed.Model do
             definitions -> put_in(connection.body["tools"], definitions)
           end
 
-        state = %{ids: MapSet.new(), rounds: 0, calls: []}
+        state = %{ids: MapSet.new(), rounds: 0, calls: [], before_tools: before_tools}
 
         with {:ok, result} <- run_turn(connection, messages, tools, validator, state, locale) do
           {:ok, Map.put(result, "skills", Enum.map(skills, &elem(&1, 0)))}
@@ -120,6 +120,7 @@ defmodule RedRed.Model do
         calls when is_list(calls) ->
           with :ok <- check_call_batch(calls, state),
                {:ok, prepared, ids} <- Tools.prepare_batch(calls, tools, state.ids, locale),
+               :ok <- if(state.rounds == 0, do: state.before_tools.(), else: :ok),
                {:ok, results} <- Tools.call_batch(prepared, locale) do
             assistant = %{
               "role" => "assistant",
@@ -130,9 +131,10 @@ defmodule RedRed.Model do
             {tool_messages, labels} = Enum.unzip(results)
 
             state = %{
-              ids: ids,
-              rounds: state.rounds + 1,
-              calls: Enum.reverse(labels, state.calls)
+              state
+              | ids: ids,
+                rounds: state.rounds + 1,
+                calls: Enum.reverse(labels, state.calls)
             }
 
             run_turn(

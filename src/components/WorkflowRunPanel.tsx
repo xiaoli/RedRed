@@ -7,12 +7,14 @@ import { workflowEntryNodes, type WorkflowRunOptions } from '../lib/workflowLink
 import type { useWorkflowRun } from '../hooks/useWorkflowRun';
 import { useSystemStore } from '../stores/useSystemStore';
 import { availableModelOptions } from '../utils/modelConfig';
-import type { Workflow } from '../types';
-import { WorkflowRunResults } from './WorkflowRunResults';
+import type { Workflow, WorkflowRun } from '../types';
+import { WorkflowRunResults, type ResumeRun } from './WorkflowRunResults';
 
 interface WorkflowRunPanelProps {
   workflow: Workflow;
   execution: ReturnType<typeof useWorkflowRun>;
+  run: WorkflowRun | null;
+  onResume: ResumeRun;
   onClose: () => void;
   visible: boolean;
   fileBusy: boolean;
@@ -30,11 +32,11 @@ interface WorkflowRunPanelProps {
   };
 }
 
-export function WorkflowRunPanel({ workflow, execution, onClose, visible, fileBusy, onFileBusyChange, projectRun, projectId, projectWorkflowNames, example }: WorkflowRunPanelProps) {
+export function WorkflowRunPanel({ workflow, execution, run, onResume, onClose, visible, fileBusy, onFileBusyChange, projectRun, projectId, projectWorkflowNames, example }: WorkflowRunPanelProps) {
   const messages = useMessages();
   const { run: text, common } = messages;
   const list = useListFormatter();
-  const { run, error, canCancel, cancelling, start, cancel } = execution;
+  const { error, canCancel, cancelling, start, cancel, isActive } = execution;
   const providers = useSystemStore((state) => state.config.providers);
   const fields = workflowEntryNodes(workflow, projectRun?.handoffs);
   const [draft, setDraft] = useState(() => new Map<string, string>());
@@ -180,7 +182,7 @@ export function WorkflowRunPanel({ workflow, execution, onClose, visible, fileBu
           );
         })}
         {error && <p role="alert" className="break-words rounded-lg bg-red-50 p-3 text-sm text-red-800">{errorText(error, messages)}</p>}
-        {run && <WorkflowRunResults key={run.id} run={run} />}
+        {run && <WorkflowRunResults key={run.id} run={run} onResume={onResume} />}
       </div>
       <footer className="space-y-2 border-t border-slate-200 px-5 py-3">
         <div className="flex flex-wrap gap-2">
@@ -197,7 +199,7 @@ export function WorkflowRunPanel({ workflow, execution, onClose, visible, fileBu
             <button
               type="button"
               onClick={() => void runWorkflow()}
-              disabled={workflow.nodes.length === 0 || fileBusy || !modelReady || example?.missingPlugin || example?.installingPlugin}
+              disabled={workflow.nodes.length === 0 || fileBusy || isActive() || !modelReady || example?.missingPlugin || example?.installingPlugin}
               className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-3 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"
             >
               <Play className="h-4 w-4" /> {run ? text.again : text.start}

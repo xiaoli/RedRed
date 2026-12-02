@@ -64,6 +64,15 @@ impl Error {
                 "运行结束后才能删除记录。",
             ),
             Some("busy") => ("A workflow is already running.", "已有工作流正在运行。"),
+            Some("notResumable") => ("This run cannot be resumed.", "这次运行无法续跑。"),
+            Some("staleRun") => (
+                "The run has changed. Refresh the run record and try again.",
+                "运行记录已更新。请刷新后重试。",
+            ),
+            Some("confirmTools") => (
+                "Confirm that the unfinished Agent nodes may call their tools again.",
+                "请确认允许未完成的 Agent 节点再次调用工具。",
+            ),
             Some("invalidWorkflow") => (
                 "Check the workflow’s nodes, connections, and inputs.",
                 "请检查工作流的节点、连线和输入。",

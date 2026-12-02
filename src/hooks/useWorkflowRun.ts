@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { cancelWorkflow, getWorkflowRun, startWorkflow } from '../lib/api';
+import { cancelWorkflow, getWorkflowRun, resumeWorkflow, startWorkflow } from '../lib/api';
 import { LocalizedError, asError, errorText } from '../lib/i18n';
 import { createId } from '../lib/workflowFile';
 import type { WorkflowRunOptions } from '../lib/workflowLinks';
@@ -48,10 +48,20 @@ export function useWorkflowRun() {
     };
   }, [backgroundId]);
 
+  function watch(snapshot: WorkflowRun) {
+    setRun(snapshot);
+    setError(null);
+    setRefreshError(null);
+    const running = snapshot.status === 'running';
+    if (!running) activeId.current = null;
+    setCanCancel(running);
+    setCancelling(false);
+    setBackgroundId(running ? snapshot.id : null);
+  }
+
   async function start(workflow: Workflow, inputs: Record<string, string>, options?: WorkflowRunOptions, projectId?: string) {
     if (activeId.current) return;
     const id = createId('run-elixir');
-    let watching = false;
     activeId.current = id;
     setError(null);
     setRefreshError(null);
@@ -77,23 +87,32 @@ export function useWorkflowRun() {
     };
     setRun(initialRun);
     try {
-      const snapshot = await startWorkflow(id, workflow, inputs, options, projectId);
-      setRun(snapshot);
-      if (snapshot.status === 'running') {
-        watching = true;
-        setCanCancel(true);
-        setBackgroundId(id);
-      }
+      watch(await startWorkflow(id, workflow, inputs, options, projectId));
     } catch (problem) {
+      activeId.current = null;
       setRun(null);
       const error = asError(problem);
       setError(new LocalizedError((messages) => messages.run.startError(errorText(error, messages))));
-    } finally {
-      if (!watching) {
-        activeId.current = null;
-        setCanCancel(false);
-        setCancelling(false);
+    }
+  }
+
+  async function resume(previous: WorkflowRun, toolsConfirmed: boolean) {
+    if (activeId.current) throw new LocalizedError((messages) => messages.run.alreadyRunning);
+    if (!previous.resume) throw new LocalizedError((messages) => messages.run.resumeUnavailable);
+    const { id, resume } = previous;
+    activeId.current = id;
+    try {
+      watch(await resumeWorkflow(id, resume, toolsConfirmed));
+    } catch (problem) {
+      // A lost response can leave a continuation running. Reconnect to the
+      // accepted attempt without submitting the request a second time.
+      const snapshot = await getWorkflowRun(id).catch(() => null);
+      if (snapshot && (snapshot.resumeCount ?? 0) > resume.attempt) {
+        watch(snapshot);
+        return;
       }
+      activeId.current = null;
+      throw problem;
     }
   }
 
@@ -119,5 +138,5 @@ export function useWorkflowRun() {
     setRefreshError(null);
   }
 
-  return { run, error: error ?? refreshError, canCancel, cancelling, start, cancel, reset, isActive: () => activeId.current !== null };
+  return { run, error: error ?? refreshError, canCancel, cancelling, start, resume, cancel, reset, isActive: () => activeId.current !== null };
 }

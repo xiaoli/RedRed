@@ -172,6 +172,28 @@ fn run_path(id: &str, locale: Locale) -> Result<String, String> {
 }
 
 #[tauri::command]
+async fn resume_workflow(
+    backend: State<'_, Service>,
+    run_id: String,
+    attempt: u64,
+    providers: Value,
+    tools_confirmed: bool,
+    locale: Locale,
+) -> Result<Value, String> {
+    backend
+        .forward(
+            Method::POST,
+            &format!("{}/resume", run_path(&run_id, locale)?),
+            Some(json!({
+                "attempt": attempt, "providers": providers, "toolsConfirmed": tools_confirmed,
+                "locale": locale
+            })),
+            locale,
+        )
+        .await
+}
+
+#[tauri::command]
 async fn cancel_workflow(
     backend: State<'_, Service>,
     run_id: String,
@@ -389,6 +411,7 @@ pub fn run() {
             test_model_connection,
             list_provider_models,
             start_workflow,
+            resume_workflow,
             cancel_workflow,
             list_workflow_runs,
             get_workflow_run,

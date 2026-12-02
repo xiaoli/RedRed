@@ -190,7 +190,9 @@ export interface WorkflowNodeRun extends WorkflowNodeAttempt {
   id: string;
   label: string;
   nodeType: WorkflowNode['type'];
-  previousAttempts?: (WorkflowNodeAttempt & { reviewRound: number })[];
+  branchSkipped?: boolean;
+  reused?: boolean;
+  previousAttempts?: WorkflowNodeAttempt[];
 }
 
 export interface WorkflowRunSummary {
@@ -201,11 +203,13 @@ export interface WorkflowRunSummary {
   startedAt: number;
   finishedAt: number | null;
   trigger: { type: 'manual' } | { type: 'schedule'; scheduledAt: number };
+  resumeCount?: number;
 }
 
 export interface WorkflowRun extends WorkflowRunSummary {
   nodes: WorkflowNodeRun[];
   error: string | null;
+  resume?: { attempt: number; providerIds: string[]; toolNodes: string[] } | null;
 }
 
 export interface WorkflowRunHistory {

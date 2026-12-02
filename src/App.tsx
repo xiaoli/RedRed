@@ -15,14 +15,14 @@ import { WorkspaceSidebar } from './components/WorkspaceSidebar';
 import { useKnowledgeDocuments } from './hooks/useKnowledgeDocuments';
 import { useWorkflowRun } from './hooks/useWorkflowRun';
 import { createWorkflowRunRequest, exportWorkflow, importWorkflow, installCodeReviewExamplePlugin, listPlugins, syncProjectSchedules } from './lib/api';
-import { asError, errorText, useLocaleStore, useMessages, type Message } from './lib/i18n';
-import { codeReviewExampleId, meetingExampleId } from './lib/workflowExamples';
+import { LocalizedError, asError, errorText, useLocaleStore, useMessages, type Message } from './lib/i18n';
+import { codeReviewExampleId, getWorkflowExamples, meetingExampleId } from './lib/workflowExamples';
 import { createId, maxWorkflowReviewRounds } from './lib/workflowFile';
 import { compileProjectRun, validateLink, workflowEntryNodes } from './lib/workflowLinks';
 import { examplesProjectId, frameId, personalProjectId, placementKey, type WorkspaceSelection } from './lib/workspaceLayout';
 import { getSelectedWorkflow, useWorkflowStore } from './stores/useWorkflowStore';
 import { useSystemStore } from './stores/useSystemStore';
-import type { AgentNodeData, PluginSummary, WorkflowNode } from './types';
+import type { AgentNodeData, PluginSummary, WorkflowNode, WorkflowRun } from './types';
 
 const button = 'inline-flex items-center justify-center gap-1.5 rounded-lg border border-gray-300 bg-white px-2.5 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50';
 
@@ -111,6 +111,9 @@ function App() {
     }];
   }), [projects, savedWorkflows, placements, links, projectText.personal, systemConfig]);
   const runTarget = currentWorkflow ?? projectGraph?.run?.workflow;
+  const trackedRun = execution.run;
+  const canvasRun = trackedRun && (trackedRun.workflowId === runTarget?.id ||
+    (selectedProject && trackedRun.workflowId === 'project:' + selectedProject.id)) ? trackedRun : null;
   const missingExamplePlugin = isExample && currentWorkflow?.id === codeReviewExampleId && plugins?.every((plugin) => plugin.id !== 'code-review');
 
   if (selectedNodeId !== null && !selectedNode) setSelectedNodeId(null);
@@ -152,8 +155,8 @@ function App() {
     return () => window.clearTimeout(timeout);
   }, [loading, loadError, projectSchedulePlans, systemConfig, locale]);
 
-  function changeSelection(action: () => void, focus = false) {
-    if (execution.isActive()) return;
+  function changeSelection(action: () => void, focus = false, preserveRun = false) {
+    if (execution.isActive() && !preserveRun) return;
     const previous = useWorkflowStore.getState().selection;
     action();
     const next = useWorkflowStore.getState().selection;
@@ -166,7 +169,24 @@ function App() {
     setTestAgent(null);
     setShowKnowledge(false);
     setFileNotice(null);
-    execution.reset();
+    if (!preserveRun) execution.reset();
+  }
+
+  async function resumeRun(run: WorkflowRun, toolsConfirmed: boolean) {
+    if (fileBusy) throw new LocalizedError((messages) => messages.run.resumeWhileFileOpen);
+    await execution.resume(run, toolsConfirmed);
+
+    const { workflows, workspace: { projects } } = useWorkflowStore.getState();
+    const project = projects.find(({ id }) => frameId({ kind: 'project', id }) === run.workflowId || 'project:' + id === run.workflowId);
+    let target: WorkspaceSelection | undefined;
+    if (project) target = { kind: 'project', id: project.id };
+    else if (workflows.some(({ id }) => id === run.workflowId)) target = { kind: 'workflow', id: run.workflowId };
+    else if (getWorkflowExamples(locale).some(({ id }) => id === run.workflowId)) target = { kind: 'example', id: run.workflowId };
+    if (target) {
+      const next = target;
+      changeSelection(() => openSelection(next), true, true);
+      setShowRunPanel(true);
+    }
   }
 
   function selectOnCanvas(target: WorkspaceSelection, nodeId: string | null = null, focus = false) {
@@ -375,7 +395,7 @@ function App() {
                 focusRequest={focusRequest}
                 onSelect={selectOnCanvas}
                 onClearNode={() => setSelectedNodeId(null)}
-                run={execution.run}
+                run={canvasRun}
                 runPanelVisible={showRunPanel}
               />
             </ReactFlowProvider>
@@ -526,6 +546,8 @@ function App() {
             key={selectedKey}
             workflow={runTarget}
             execution={execution}
+            run={canvasRun}
+            onResume={resumeRun}
             onClose={() => setShowRunPanel(false)}
             visible={showRunPanel}
             fileBusy={fileBusy}
@@ -559,7 +581,7 @@ function App() {
         <ProjectKnowledgeDialog key={knowledgeProjectId} projectId={knowledgeProjectId} projects={projectChoices}
           library={knowledgeLibrary} savingProject={saving} onClose={() => setShowKnowledge(false)} />
       )}
-      {showRunHistory && <WorkflowHistoryDialog liveRun={execution.run} onClose={() => setShowRunHistory(false)} />}
+      {showRunHistory && <WorkflowHistoryDialog liveRun={execution.run} onResume={resumeRun} onClose={() => setShowRunHistory(false)} />}
       {workspaceDialog && (
         <WorkflowDialog
           mode={workspaceDialog.mode}

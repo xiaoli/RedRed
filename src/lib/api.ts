@@ -17,6 +17,7 @@ function agentConfig(data: AgentNodeData, allowUnavailableModel = false) {
   const reasoning = data.reasoningParams;
   return {
     modelId: model?.id ?? '',
+    providerId: provider?.id,
     role: data.role,
     systemPrompt: data.systemPrompt,
     outputSchema: data.outputSchema,
@@ -120,6 +121,16 @@ export function startWorkflow(
     run: { id: runId, workflowId: workflow.id, workflowName: workflow.metadata.name },
     request: { ...createWorkflowRunRequest(workflow, inputs, options), projectId },
     locale: getLocale(),
+  });
+}
+
+export function resumeWorkflow(runId: string, resume: NonNullable<WorkflowRun['resume']>, toolsConfirmed: boolean) {
+  const configuredProviders = useSystemStore.getState().config.providers;
+  const providers = Object.fromEntries(configuredProviders
+    .filter((provider) => resume.providerIds.includes(provider.id))
+    .map((provider) => [provider.id, { apiKey: provider.apiKey.trim(), baseUrl: provider.baseURL?.trim() || undefined }]));
+  return invoke<WorkflowRun>('resume_workflow', {
+    runId, attempt: resume.attempt, providers, toolsConfirmed, locale: getLocale(),
   });
 }
 

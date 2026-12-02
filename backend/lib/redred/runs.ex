@@ -1,9 +1,19 @@
 defmodule RedRed.Runs do
   use GenServer
   alias RedRed.Workflow
+  alias RedRed.Workflow.Checkpoint
 
   def start_link(directory), do: GenServer.start_link(__MODULE__, directory, name: __MODULE__)
   def start(run, plan, locale), do: GenServer.call(__MODULE__, {:start, run, plan, locale})
+
+  def resume(id, attempt, providers, tools_confirmed, locale),
+    do:
+      GenServer.call(
+        __MODULE__,
+        {:resume, id, attempt, providers, tools_confirmed, locale},
+        35_000
+      )
+
   def get(id), do: GenServer.call(__MODULE__, {:get, id})
   def list, do: GenServer.call(__MODULE__, :list)
   def cancel(id), do: GenServer.call(__MODULE__, {:cancel, id})
@@ -32,34 +42,37 @@ defmodule RedRed.Runs do
         {:reply, {:error, :busy}, state}
 
       {:error, :not_found} ->
-        with :ok <- save(state, run) do
-          case Task.Supervisor.start_child(RedRed.RunTasks, fn ->
-                 Workflow.execute(id, plan, locale)
-               end) do
-            {:ok, pid} ->
-              active = Map.put(state.active, id, {pid, Process.monitor(pid)})
-              {:reply, {:ok, run}, %{state | active: active}}
+        launch(state, run, plan, locale)
 
-            {:error, _} ->
-              save(state, Workflow.finish(run, "interrupted"))
-              {:reply, {:error, :storage}, state}
-          end
-        else
-          error -> {:reply, error, state}
-        end
+      {:ok, existing} ->
+        {:reply, {:ok, public_run(existing)}, state}
 
-      existing ->
-        {:reply, existing, state}
+      error ->
+        {:reply, error, state}
     end
   end
 
-  def handle_call({:get, id}, _from, state), do: {:reply, snapshot(state, id), state}
+  def handle_call({:resume, id, attempt, providers, tools_confirmed, locale}, _from, state) do
+    with {:ok, run} <- snapshot(state, id),
+         :ok <- check_resume(run, attempt, tools_confirmed),
+         :ok <- if(map_size(state.active) == 0, do: :ok, else: {:error, :busy}),
+         {:ok, reopened, plan, original_locale} <- Workflow.resume(run, providers, locale) do
+      launch(state, reopened, plan, original_locale)
+    else
+      error -> {:reply, error, state}
+    end
+  end
+
+  def handle_call({:get, id}, _from, state) do
+    result = with {:ok, run} <- snapshot(state, id), do: {:ok, public_run(run)}
+    {:reply, result, state}
+  end
 
   def handle_call(:list, _from, state) do
     {runs, unreadable} =
       Enum.reduce(ids(state), {[], 0}, fn id, {runs, unreadable} ->
         case snapshot(state, id) do
-          {:ok, run} -> {[Map.drop(run, ["nodes", "error"]) | runs], unreadable}
+          {:ok, run} -> {[Map.drop(run, ~w(nodes error checkpoint)) | runs], unreadable}
           {:error, _} -> {runs, unreadable + 1}
         end
       end)
@@ -129,6 +142,45 @@ defmodule RedRed.Runs do
       nil ->
         {:noreply, state}
     end
+  end
+
+  defp check_resume(run, attempt, tools_confirmed) do
+    case Checkpoint.resume_info(run) do
+      %{"attempt" => ^attempt, "toolNodes" => tools} when tools == [] or tools_confirmed ->
+        :ok
+
+      %{"attempt" => ^attempt} ->
+        {:error, :confirm_tools}
+
+      %{} ->
+        {:error, :stale_run}
+
+      nil ->
+        {:error, :not_resumable}
+    end
+  end
+
+  defp launch(state, %{"id" => id} = run, plan, locale) do
+    with :ok <- save(state, run) do
+      case Task.Supervisor.start_child(RedRed.RunTasks, fn ->
+             Workflow.execute(id, plan, locale)
+           end) do
+        {:ok, pid} ->
+          active = Map.put(state.active, id, {pid, Process.monitor(pid)})
+          {:reply, {:ok, public_run(run)}, %{state | active: active}}
+
+        {:error, _} ->
+          save(state, Workflow.finish(run, "interrupted"))
+          {:reply, {:error, :storage}, state}
+      end
+    else
+      error -> {:reply, error, state}
+    end
+  end
+
+  defp public_run(run) do
+    run = Map.put(run, "resume", Checkpoint.resume_info(run))
+    Map.delete(run, "checkpoint")
   end
 
   defp snapshot(state, id) do

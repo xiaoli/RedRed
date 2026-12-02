@@ -1,10 +1,9 @@
 defmodule RedRed.Workflow do
   alias RedRed.{Model, Plugins, Runs, Workspace}
-  alias RedRed.Workflow.Graph
+  alias RedRed.Workflow.{Checkpoint, Graph}
 
   @max_parallel_nodes 4
   @max_review_rounds 10
-  @attempt_fields ~w(status startedAt finishedAt result error selectedBranch reviewRound)
 
   def valid_id?(id), do: is_binary(id) and Regex.match?(~r/\Arun-elixir-[0-9a-f]{32}\z/, id)
 
@@ -19,7 +18,43 @@ defmodule RedRed.Workflow do
       when is_binary(workflow_id) and is_binary(name) and is_list(nodes) and is_list(edges) and
              is_map(inputs) and locale in ["en", "zh-CN"] do
     with true <- valid_id?(id),
-         {:ok, request, plugins} <- Workspace.call({:workflow_resources, request, locale}),
+         {:ok, nodes, plan} <- build_plan(request, locale) do
+      run = %{
+        "id" => id,
+        "workflowId" => workflow_id,
+        "workflowName" => name,
+        "status" => "running",
+        "startedAt" => now(),
+        "finishedAt" => nil,
+        "trigger" => trigger,
+        "nodes" => Enum.map(nodes, &initial_node/1),
+        "error" => nil,
+        "checkpoint" => Checkpoint.capture(request, locale, plan.reviews)
+      }
+
+      {:ok, run, plan, locale}
+    else
+      {:error, :storage} = error -> error
+      _ -> :error
+    end
+  end
+
+  def prepare(_, _), do: :error
+
+  def resume(run, providers, locale) do
+    with {:ok, request, original_locale} <- Checkpoint.restore_request(run, providers, locale),
+         {:ok, _nodes, %{preparation_error: nil} = plan} <- build_plan(request, locale) do
+      state = Checkpoint.restore_state(run, plan)
+      {:ok, Checkpoint.reopen(run), Map.put(plan, :restored, state), original_locale}
+    else
+      {:ok, _nodes, %{preparation_error: error}} -> {:error, error}
+      :error -> {:error, :invalid_workflow}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp build_plan(%{"edges" => edges, "inputs" => inputs} = request, locale) do
+    with {:ok, request, plugins} <- Workspace.call({:workflow_resources, request, locale}),
          nodes = request["nodes"],
          error = request["preparationError"],
          true <- nodes != [] and Enum.all?(nodes, &valid_node?/1),
@@ -30,18 +65,6 @@ defmodule RedRed.Workflow do
          true <- Enum.all?(inputs, fn {_, text} -> is_binary(text) end),
          {:ok, graph} <- Graph.build(nodes, edges, handoffs || []),
          true <- Enum.all?(priorities, &valid_priority?(&1, graph.nodes)) do
-      run = %{
-        "id" => id,
-        "workflowId" => workflow_id,
-        "workflowName" => name,
-        "status" => "running",
-        "startedAt" => now(),
-        "finishedAt" => nil,
-        "trigger" => trigger,
-        "nodes" => Enum.map(nodes, &initial_node/1),
-        "error" => nil
-      }
-
       plan =
         Map.merge(graph, %{
           inputs: inputs,
@@ -50,14 +73,12 @@ defmodule RedRed.Workflow do
           preparation_error: error
         })
 
-      {:ok, run, plan, locale}
+      {:ok, nodes, plan}
     else
       {:error, :storage} = error -> error
       _ -> :error
     end
   end
-
-  def prepare(_, _), do: :error
 
   def execute(id, %{preparation_error: error}, _locale) when is_binary(error) do
     persist(id, &finish(&1, "failed", error))
@@ -72,7 +93,7 @@ defmodule RedRed.Workflow do
       feedback: %{}
     }
 
-    dispatch(id, graph, locale, state)
+    dispatch(id, graph, locale, Map.merge(state, Map.get(graph, :restored, %{})))
   end
 
   def finish(run, status, error \\ nil) do
@@ -91,7 +112,11 @@ defmodule RedRed.Workflow do
             %{node | "status" => "interrupted", "finishedAt" => time}
 
           {terminal, "waiting"} when terminal in ["failed", "interrupted"] ->
-            %{node | "status" => "skipped", "finishedAt" => time}
+            Map.merge(node, %{
+              "status" => "skipped",
+              "finishedAt" => time,
+              "branchSkipped" => false
+            })
 
           _ ->
             node
@@ -191,7 +216,7 @@ defmodule RedRed.Workflow do
       persist(
         id,
         &update_node(&1, node_id, fn node ->
-          %{node | "status" => "skipped", "finishedAt" => now()}
+          Map.merge(node, %{"status" => "skipped", "finishedAt" => now(), "branchSkipped" => true})
         end)
       )
 
@@ -203,8 +228,15 @@ defmodule RedRed.Workflow do
       plugins = Plugins.for_node(node, graph.plugins)
       round = if review, do: review_round(state, review)
       persist(id, &start_node(&1, node_id, round))
+      coordinator = self()
       # Linked tasks stop with the workflow coordinator when the run is cancelled.
-      task = Task.async(fn -> run_node(node, input, plugins, locale) end)
+      task =
+        Task.async(fn ->
+          run_node(node, input, plugins, locale, fn ->
+            mark_tools_started(coordinator, node_id)
+          end)
+        end)
+
       %{state | running: Map.put(state.running, task.ref, {node_id, task})}
     end
   end
@@ -239,6 +271,15 @@ defmodule RedRed.Workflow do
 
   defp await_node(id, graph, locale, %{running: running} = state) do
     receive do
+      {:tools_starting, node_id, pid, ref} ->
+        persist(
+          id,
+          &update_node(&1, node_id, fn node -> Map.put(node, "toolsMayHaveRun", true) end)
+        )
+
+        send(pid, {:tools_saved, ref})
+        await_node(id, graph, locale, state)
+
       {ref, outcome} when is_map_key(running, ref) ->
         Process.demonitor(ref, [:flush])
         {{node_id, _task}, running} = Map.pop!(running, ref)
@@ -343,13 +384,28 @@ defmodule RedRed.Workflow do
     |> text_result()
   end
 
-  defp run_node(%{"type" => "agent", "data" => config}, input, plugins, locale) do
-    with {:ok, result} <- Model.run_agent(config, input["output"], plugins, locale) do
+  defp mark_tools_started(coordinator, node_id) do
+    ref = make_ref()
+    send(coordinator, {:tools_starting, node_id, self(), ref})
+
+    receive do
+      {:tools_saved, ^ref} -> :ok
+    end
+  end
+
+  defp run_node(%{"type" => "agent", "data" => config}, input, plugins, locale, before_tools) do
+    with {:ok, result} <- Model.run_agent(config, input["output"], plugins, locale, before_tools) do
       {:ok, result, nil}
     end
   end
 
-  defp run_node(%{"type" => "condition", "data" => %{"field" => field}}, input, _plugins, locale) do
+  defp run_node(
+         %{"type" => "condition", "data" => %{"field" => field}},
+         input,
+         _plugins,
+         locale,
+         _before_tools
+       ) do
     field = String.trim(field)
 
     case input do
@@ -383,7 +439,7 @@ defmodule RedRed.Workflow do
     end
   end
 
-  defp run_node(_node, input, _plugins, _locale), do: {:ok, input, nil}
+  defp run_node(_node, input, _plugins, _locale, _before_tools), do: {:ok, input, nil}
 
   defp text_result(text), do: %{"output" => text, "skills" => [], "toolCalls" => []}
 
@@ -421,7 +477,7 @@ defmodule RedRed.Workflow do
     update_in(run["nodes"], fn nodes ->
       Enum.map(nodes, fn node ->
         if node["id"] in members do
-          attempts = Map.get(node, "previousAttempts", []) ++ [Map.take(node, @attempt_fields)]
+          attempts = Map.get(node, "previousAttempts", []) ++ [Checkpoint.attempt(node)]
 
           node
           |> Map.merge(%{
@@ -433,7 +489,7 @@ defmodule RedRed.Workflow do
             "reviewRound" => round,
             "previousAttempts" => attempts
           })
-          |> Map.delete("selectedBranch")
+          |> Map.drop(~w(selectedBranch toolsMayHaveRun reused))
         else
           node
         end
