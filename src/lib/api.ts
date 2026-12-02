@@ -117,11 +117,15 @@ export function startWorkflow(
   options?: WorkflowRunOptions,
   projectId?: string,
 ) {
-  return invoke<WorkflowRun>('start_workflow', {
+  const body = {
     run: { id: runId, workflowId: workflow.id, workflowName: workflow.metadata.name },
     request: { ...createWorkflowRunRequest(workflow, inputs, options), projectId },
     locale: getLocale(),
-  });
+  };
+  if (new TextEncoder().encode(JSON.stringify(body)).byteLength > 2 * 1024 * 1024) {
+    throw new LocalizedError(({ run }) => run.requestTooLarge);
+  }
+  return invoke<WorkflowRun>('start_workflow', body);
 }
 
 export function resumeWorkflow(runId: string, resume: NonNullable<WorkflowRun['resume']>, toolsConfirmed: boolean) {
@@ -178,21 +182,25 @@ export function exportWorkflow(workflow: Workflow) {
   });
 }
 
-export async function importMeetingNotes() {
-  if (!isTauri()) throw new LocalizedError(({ run }) => run.meetingFiles.desktopRequired);
+export type TextFileExtension = 'txt' | 'md' | 'csv' | 'json';
+
+export async function importWorkflowInputFile() {
   const locale = getLocale();
-  return invoke<{ name: string; content: string } | null>('import_meeting_notes', {
-    title: getMessages(locale).run.meetingFiles.open,
+  if (!isTauri()) throw new LocalizedError(({ files }) => files.desktopRequired);
+  return invoke<{ name: string; content: string } | null>('import_workflow_input', {
+    title: getMessages(locale).files.chooseInput,
     locale,
   });
 }
 
-export async function exportMeetingMinutes(content: string) {
-  if (!isTauri()) throw new LocalizedError(({ run }) => run.meetingFiles.desktopRequired);
+export async function exportTextFile(content: string, extension: TextFileExtension, fileName: string, title: string) {
+  if (!isTauri()) throw new LocalizedError(({ files }) => files.desktopRequired);
   const locale = getLocale();
-  return invoke<boolean>('export_meeting_minutes', {
+  return invoke<boolean>('export_text_file', {
     content,
-    title: getMessages(locale).run.meetingFiles.save,
+    extension,
+    fileName,
+    title,
     locale,
   });
 }

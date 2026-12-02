@@ -12,7 +12,13 @@ const dateFormats: Record<Locale, Intl.DateTimeFormat> = {
   'zh-CN': new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'medium' }),
 };
 
-function RunDetail({ id, liveRun, onResume }: { id: string; liveRun: WorkflowRun | null; onResume: ResumeRun }) {
+function RunDetail({ id, liveRun, onResume, fileBusy, onFileBusyChange }: {
+  id: string;
+  liveRun: WorkflowRun | null;
+  onResume: ResumeRun;
+  fileBusy: boolean;
+  onFileBusyChange: (busy: boolean) => void;
+}) {
   const messages = useMessages();
   const dateFormat = useLocaleStore((state) => dateFormats[state.locale]);
   const [saved, setSaved] = useState<WorkflowRun | null>(null);
@@ -57,7 +63,7 @@ function RunDetail({ id, liveRun, onResume }: { id: string; liveRun: WorkflowRun
           {!!run.resumeCount && <p className="mt-1 text-xs text-slate-600">{messages.history.resumed(run.resumeCount)}</p>}
         </header>
         {error && !liveRun && <p role="alert" className="text-sm text-red-800">{messages.history.detailError(errorText(error, messages))}</p>}
-        <WorkflowRunResults key={run.id} run={run} onResume={onResume} />
+        <WorkflowRunResults key={run.id} run={run} onResume={onResume} fileBusy={fileBusy} onFileBusyChange={onFileBusyChange} />
       </div>
     );
   }
@@ -66,7 +72,13 @@ function RunDetail({ id, liveRun, onResume }: { id: string; liveRun: WorkflowRun
     : <p role="status" className="text-sm text-slate-600">{messages.history.loadingDetail}</p>;
 }
 
-export function WorkflowHistoryDialog({ liveRun, onResume, onClose }: { liveRun: WorkflowRun | null; onResume: ResumeRun; onClose: () => void }) {
+export function WorkflowHistoryDialog({ liveRun, onResume, onClose, fileBusy, onFileBusyChange }: {
+  liveRun: WorkflowRun | null;
+  onResume: ResumeRun;
+  onClose: () => void;
+  fileBusy: boolean;
+  onFileBusyChange: (busy: boolean) => void;
+}) {
   const messages = useMessages();
   const { common, history: text } = messages;
   const dateFormat = useLocaleStore((state) => dateFormats[state.locale]);
@@ -183,7 +195,7 @@ export function WorkflowHistoryDialog({ liveRun, onResume, onClose }: { liveRun:
                     type="button"
                     aria-current={id === item.id}
                     onClick={() => { setSelectedId(item.id); setConfirmDelete(false); setDeleteError(null); setCancelError(null); }}
-                    disabled={deleting}
+                    disabled={deleting || fileBusy}
                     className={'block w-full rounded-lg border px-3 py-2.5 text-left ' + (id === item.id
                       ? 'border-blue-200 bg-white shadow-sm' : 'border-transparent hover:bg-slate-100')}
                   >
@@ -201,11 +213,11 @@ export function WorkflowHistoryDialog({ liveRun, onResume, onClose }: { liveRun:
             </ul>
             <div className="flex min-w-0 flex-1 flex-col">
               <div className="min-h-0 flex-1 overflow-y-auto p-5">
-                {id && <RunDetail key={id} id={id} liveRun={selectedLiveRun} onResume={onResume} />}
+                {id && <RunDetail key={id} id={id} liveRun={selectedLiveRun} onResume={onResume} fileBusy={fileBusy} onFileBusyChange={onFileBusyChange} />}
               </div>
               {id && running && (
                 <footer className="flex justify-end border-t border-slate-200 px-5 py-3">
-                  <button type="button" onClick={() => void cancelRun()} disabled={cancelling} className="flex items-center gap-1.5 text-sm text-slate-700 hover:text-slate-900 disabled:opacity-50">
+                  <button type="button" onClick={() => void cancelRun()} disabled={cancelling || fileBusy} className="flex items-center gap-1.5 text-sm text-slate-700 hover:text-slate-900 disabled:opacity-50">
                     <Square aria-hidden="true" className="h-4 w-4" /> {cancelling ? messages.run.cancelling : messages.run.cancel}
                   </button>
                 </footer>
@@ -216,10 +228,10 @@ export function WorkflowHistoryDialog({ liveRun, onResume, onClose }: { liveRun:
                     <>
                       <p className="mr-auto text-sm text-slate-600">{text.confirmDelete}</p>
                       <button type="button" onClick={() => setConfirmDelete(false)} disabled={deleting} className="text-sm text-slate-600 hover:text-slate-900">{common.back}</button>
-                      <button type="button" onClick={() => void remove()} disabled={deleting} className="rounded-md bg-red-600 px-3 py-1.5 text-sm text-white hover:bg-red-700 disabled:opacity-50">{common.confirmDelete}</button>
+                      <button type="button" onClick={() => void remove()} disabled={deleting || fileBusy} className="rounded-md bg-red-600 px-3 py-1.5 text-sm text-white hover:bg-red-700 disabled:opacity-50">{common.confirmDelete}</button>
                     </>
                   ) : (
-                    <button type="button" onClick={() => setConfirmDelete(true)} className="flex items-center gap-1.5 text-sm text-red-700 hover:text-red-900">
+                    <button type="button" onClick={() => setConfirmDelete(true)} disabled={fileBusy} className="flex items-center gap-1.5 text-sm text-red-700 hover:text-red-900 disabled:opacity-50">
                       <Trash2 className="h-4 w-4" /> {text.delete}
                     </button>
                   )}

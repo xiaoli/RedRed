@@ -347,7 +347,7 @@ function App() {
           >
             <Play className="h-4 w-4" /> {running ? run.status.running : selectedProject ? projectText.run : run.button}
           </button>
-          <button onClick={() => setShowRunHistory(true)} className={button}>
+          <button onClick={() => setShowRunHistory(true)} disabled={fileBusy} className={button}>
             <History className="h-4 w-4" /> {messages.history.title}
           </button>
           <button onClick={() => setShowSettings(true)} aria-label={common.settings} title={common.settings} className={button}>
@@ -581,7 +581,7 @@ function App() {
         <ProjectKnowledgeDialog key={knowledgeProjectId} projectId={knowledgeProjectId} projects={projectChoices}
           library={knowledgeLibrary} savingProject={saving} onClose={() => setShowKnowledge(false)} />
       )}
-      {showRunHistory && <WorkflowHistoryDialog liveRun={execution.run} onResume={resumeRun} onClose={() => setShowRunHistory(false)} />}
+      {showRunHistory && <WorkflowHistoryDialog liveRun={execution.run} onResume={resumeRun} onClose={() => setShowRunHistory(false)} fileBusy={fileBusy} onFileBusyChange={setFileBusy} />}
       {workspaceDialog && (
         <WorkflowDialog
           mode={workspaceDialog.mode}

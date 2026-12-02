@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Download, FolderOpen, Play, Square, X } from 'lucide-react';
-import { exportMeetingMinutes, importMeetingNotes } from '../lib/api';
+import { exportTextFile, importWorkflowInputFile } from '../lib/api';
 import { LocalizedError, asError, errorText, useListFormatter, useMessages } from '../lib/i18n';
 import { meetingExampleId } from '../lib/workflowExamples';
 import { workflowEntryNodes, type WorkflowRunOptions } from '../lib/workflowLinks';
@@ -34,14 +34,14 @@ interface WorkflowRunPanelProps {
 
 export function WorkflowRunPanel({ workflow, execution, run, onResume, onClose, visible, fileBusy, onFileBusyChange, projectRun, projectId, projectWorkflowNames, example }: WorkflowRunPanelProps) {
   const messages = useMessages();
-  const { run: text, common } = messages;
+  const { run: text, common, files } = messages;
   const list = useListFormatter();
   const { error, canCancel, cancelling, start, cancel, isActive } = execution;
   const providers = useSystemStore((state) => state.config.providers);
   const fields = workflowEntryNodes(workflow, projectRun?.handoffs);
   const [draft, setDraft] = useState(() => new Map<string, string>());
-  const [notesFile, setNotesFile] = useState<string | null>(null);
-  const [notesError, setNotesError] = useState<Error | null>(null);
+  const [inputFiles, setInputFiles] = useState(() => new Map<string, string>());
+  const [inputErrors, setInputErrors] = useState(() => new Map<string, Error>());
   const [minutesError, setMinutesError] = useState<Error | null>(null);
   const [minutesSaved, setMinutesSaved] = useState(false);
   const inputs = Object.fromEntries(fields.map((field) => [
@@ -60,18 +60,25 @@ export function WorkflowRunPanel({ workflow, execution, run, onResume, onClose, 
   const modelReady = !example || defaultModelReady || !!modelOverride;
   const recipient = models.find(({ id }) => id === (modelOverride ?? defaultModelId))?.providerName;
 
-  async function chooseNotes(inputId: string) {
+  async function chooseInputFile(inputId: string) {
     onFileBusyChange(true);
-    setNotesError(null);
+    setInputErrors((current) => {
+      const next = new Map(current);
+      next.delete(inputId);
+      return next;
+    });
     try {
-      const file = await importMeetingNotes();
+      const file = await importWorkflowInputFile();
       if (file) {
         setDraft((current) => new Map(current).set(inputId, file.content));
-        setNotesFile(file.name);
+        setInputFiles((current) => new Map(current).set(inputId, file.name));
       }
     } catch (problem) {
       const error = asError(problem);
-      setNotesError(new LocalizedError((messages) => messages.run.meetingFiles.openError(errorText(error, messages))));
+      setInputErrors((current) => new Map(current).set(
+        inputId,
+        new LocalizedError((messages) => messages.files.openInputError(errorText(error, messages))),
+      ));
     } finally {
       onFileBusyChange(false);
     }
@@ -82,7 +89,7 @@ export function WorkflowRunPanel({ workflow, execution, run, onResume, onClose, 
     setMinutesError(null);
     setMinutesSaved(false);
     try {
-      setMinutesSaved(await exportMeetingMinutes(content));
+      setMinutesSaved(await exportTextFile(content, 'md', 'meeting-minutes.md', text.meetingFiles.save));
     } catch (problem) {
       const error = asError(problem);
       setMinutesError(new LocalizedError((messages) => messages.run.meetingFiles.saveError(errorText(error, messages))));
@@ -140,7 +147,6 @@ export function WorkflowRunPanel({ workflow, execution, run, onResume, onClose, 
           </button>
         )}
         {!running && fields.map((field, index) => {
-          const isMeetingNotes = meetingExample && field.type === 'input';
           const inputId = 'workflow-input-' + index;
           return (
             <div key={field.id} className="space-y-2">
@@ -149,40 +155,40 @@ export function WorkflowRunPanel({ workflow, execution, run, onResume, onClose, 
                   {projectWorkflowNames?.[field.id] && <span className="block text-xs text-slate-500">{projectWorkflowNames[field.id]}</span>}
                   {field.data.label}
                 </label>
-                {isMeetingNotes && (
-                  <button
-                    type="button"
-                    onClick={() => void chooseNotes(field.id)}
-                    disabled={fileBusy}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 px-2 py-1 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-                  >
-                    <FolderOpen aria-hidden="true" className="h-4 w-4" /> {text.meetingFiles.open}
-                  </button>
-                )}
+                <button
+                  type="button"
+                  onClick={() => void chooseInputFile(field.id)}
+                  disabled={fileBusy}
+                  aria-label={`${files.openInput}: ${field.data.label}`}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 px-2 py-1 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                >
+                  <FolderOpen aria-hidden="true" className="h-4 w-4" /> {files.openInput}
+                </button>
               </div>
-              {isMeetingNotes && notesFile && (
-                <p role="status" className="break-words text-xs text-slate-600">{text.meetingFiles.selected(notesFile)}</p>
+              <p className="text-xs text-slate-500">{files.inputFormatHint}</p>
+              {inputFiles.has(field.id) && (
+                <p role="status" className="break-words text-xs text-slate-600">{files.selectedInput(inputFiles.get(field.id)!)}</p>
               )}
               <textarea
                 id={inputId}
                 value={inputs[field.id]}
-                readOnly={isMeetingNotes && fileBusy}
-                aria-describedby={isMeetingNotes && recipient ? 'meeting-notes-recipient' : undefined}
+                readOnly={fileBusy}
+                aria-describedby={meetingExample && field.type === 'input' && recipient ? 'meeting-notes-recipient' : undefined}
                 onChange={(event) => setDraft(new Map(draft).set(field.id, event.target.value))}
-                rows={isMeetingNotes ? 6 : 3}
+                rows={field.type === 'input' ? 6 : 3}
                 className="block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
               />
-              {isMeetingNotes && recipient && (
+              {meetingExample && field.type === 'input' && recipient && (
                 <p id="meeting-notes-recipient" className="break-words text-xs text-slate-600">{text.meetingFiles.recipient(recipient)}</p>
               )}
-              {isMeetingNotes && notesError && (
-                <p role="alert" className="break-words rounded-lg bg-red-50 p-3 text-sm text-red-800">{errorText(notesError, messages)}</p>
+              {inputErrors.has(field.id) && (
+                <p role="alert" className="break-words rounded-lg bg-red-50 p-3 text-sm text-red-800">{errorText(inputErrors.get(field.id)!, messages)}</p>
               )}
             </div>
           );
         })}
         {error && <p role="alert" className="break-words rounded-lg bg-red-50 p-3 text-sm text-red-800">{errorText(error, messages)}</p>}
-        {run && <WorkflowRunResults key={run.id} run={run} onResume={onResume} />}
+        {run && <WorkflowRunResults key={run.id} run={run} onResume={onResume} fileBusy={fileBusy} onFileBusyChange={onFileBusyChange} />}
       </div>
       <footer className="space-y-2 border-t border-slate-200 px-5 py-3">
         <div className="flex flex-wrap gap-2">

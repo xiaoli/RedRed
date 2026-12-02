@@ -207,6 +207,7 @@ export interface WorkflowRunSummary {
 }
 
 export interface WorkflowRun extends WorkflowRunSummary {
+  inputs?: Record<string, string>;
   nodes: WorkflowNodeRun[];
   error: string | null;
   resume?: { attempt: number; providerIds: string[]; toolNodes: string[] } | null;

@@ -261,6 +261,35 @@ defmodule RedRed.BackgroundRunTest do
     assert %{body: %{"runs" => []}} = request(server, :get, "/v1/runs")
   end
 
+  test "run details retain input values for export while history summaries remain small" do
+    model = serve({ModelFixture, self()})
+    server = serve({RedRed.Router, "test-token"})
+    payload = workflow(model, "run-elixir-" <> String.duplicate("d", 32))
+    payload = put_in(payload, [:request, :inputs], %{in: "Local research source"})
+    payload =
+      update_in(payload, [:request, :nodes], fn nodes ->
+        Enum.map(nodes, fn
+          %{type: "agent", data: data} = node ->
+            %{node | data: Map.put(data, :providerId, "fixture")}
+
+          node ->
+            node
+        end)
+      end)
+    id = payload.run.id
+
+    assert %{status: 202, body: %{"inputs" => %{"in" => "Local research source"}}} =
+             request(server, :post, "/v1/runs", json: payload)
+
+    assert_receive {:model_request, agent, _request}, 1_000
+    send(agent, :reply)
+    assert %{"status" => "completed", "inputs" => %{"in" => "Local research source"}} =
+             terminal_snapshot(server, id)
+
+    assert %{body: %{"runs" => [%{"id" => ^id} = summary]}} = request(server, :get, "/v1/runs")
+    refute Map.has_key?(summary, "inputs")
+  end
+
   test "an authenticated Agent preview uses selected resources and returns a result outside run history",
        %{tmp_dir: directory} do
     model = serve({ModelFixture, self()})

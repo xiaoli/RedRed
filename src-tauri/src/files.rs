@@ -24,6 +24,16 @@ pub(crate) fn pick_text_file(app: &AppHandle, title: String) -> Result<Option<Pa
         .transpose()
 }
 
+fn pick_workflow_input_file(app: &AppHandle, title: String) -> Result<Option<PathBuf>, String> {
+    app.dialog()
+        .file()
+        .set_title(title)
+        .add_filter("Text, Markdown, CSV, JSON", &["txt", "md", "csv", "json"])
+        .blocking_pick_file()
+        .map(|file| file.into_path().map_err(|error| error.to_string()))
+        .transpose()
+}
+
 #[tauri::command]
 pub(crate) async fn import_workflow(
     app: AppHandle,
@@ -93,25 +103,38 @@ pub(crate) struct TextFile {
     pub content: String,
 }
 
-const MEETING_NOTES_MAX_BYTES: u64 = 1024 * 1024;
+const WORKFLOW_INPUT_MAX_BYTES: u64 = 1024 * 1024;
 pub(crate) const MAX_KNOWLEDGE_FILE_BYTES: u64 = 16 * 1024;
-
-async fn read_meeting_notes(path: PathBuf, locale: Locale) -> Result<TextFile, String> {
-    read_text_file(path, MEETING_NOTES_MAX_BYTES, locale).await
-}
 
 pub(crate) async fn read_text_file(
     path: PathBuf,
     max_bytes: u64,
     locale: Locale,
 ) -> Result<TextFile, String> {
+    read_text_file_with_extensions(
+        path,
+        max_bytes,
+        &["txt", "md"],
+        locale.text("Choose a .txt or .md file.", "请选择 .txt 或 .md 文件。"),
+        locale,
+    )
+    .await
+}
+
+async fn read_text_file_with_extensions(
+    path: PathBuf,
+    max_bytes: u64,
+    allowed_extensions: &[&str],
+    extension_error: &str,
+    locale: Locale,
+) -> Result<TextFile, String> {
     let extension = path.extension().and_then(|extension| extension.to_str());
     if !extension.is_some_and(|extension| {
-        extension.eq_ignore_ascii_case("txt") || extension.eq_ignore_ascii_case("md")
+        allowed_extensions
+            .iter()
+            .any(|allowed| extension.eq_ignore_ascii_case(allowed))
     }) {
-        return Err(locale
-            .text("Choose a .txt or .md file.", "请选择 .txt 或 .md 文件。")
-            .into());
+        return Err(extension_error.into());
     }
     let read_error = locale.text("Could not read the selected file.", "无法读取所选文件。");
     let metadata = tokio::fs::metadata(&path).await.map_err(|_| read_error)?;
@@ -119,10 +142,12 @@ pub(crate) async fn read_text_file(
         return Err(read_error.into());
     }
     let too_large = || {
-        let size = if max_bytes == MEETING_NOTES_MAX_BYTES {
-            "1 MiB".to_owned()
-        } else {
-            format!("{} KiB", max_bytes / 1024)
+        let size = match max_bytes {
+            bytes if bytes % (1024 * 1024) == 0 => {
+                format!("{} MiB", bytes / (1024 * 1024))
+            }
+            bytes if bytes % 1024 == 0 => format!("{} KiB", bytes / 1024),
+            bytes => format!("{bytes} bytes"),
         };
         message!(
             locale,
@@ -170,30 +195,54 @@ pub(crate) async fn read_text_file(
 }
 
 #[tauri::command]
-pub(crate) async fn import_meeting_notes(
+pub(crate) async fn import_workflow_input(
     app: AppHandle,
     title: String,
     locale: Locale,
 ) -> Result<Option<TextFile>, String> {
-    let Some(path) = pick_text_file(&app, title)? else {
+    let Some(path) = pick_workflow_input_file(&app, title)? else {
         return Ok(None);
     };
-    read_meeting_notes(path, locale).await.map(Some)
+    read_text_file_with_extensions(
+        path,
+        WORKFLOW_INPUT_MAX_BYTES,
+        &["txt", "md", "csv", "json"],
+        locale.text(
+            "Choose a .txt, .md, .csv or .json file.",
+            "请选择 .txt、.md、.csv 或 .json 文件。",
+        ),
+        locale,
+    )
+    .await
+    .map(Some)
 }
 
 #[tauri::command]
-pub(crate) async fn export_meeting_minutes(
+pub(crate) async fn export_text_file(
     app: AppHandle,
     content: String,
+    extension: String,
+    file_name: String,
     title: String,
     locale: Locale,
 ) -> Result<bool, String> {
+    let label = match extension.as_str() {
+        "txt" => "Text",
+        "md" => "Markdown",
+        "csv" => "CSV",
+        "json" => "JSON",
+        _ => {
+            return Err(locale
+                .text("Choose a supported file format.", "请选择支持的文件格式。")
+                .into());
+        }
+    };
     let Some(file) = app
         .dialog()
         .file()
         .set_title(title)
-        .add_filter("Markdown", &["md"])
-        .set_file_name("meeting-minutes.md")
+        .add_filter(label, &[extension.as_str()])
+        .set_file_name(file_name)
         .blocking_save_file()
     else {
         return Ok(false);
@@ -209,11 +258,13 @@ mod tests {
     use std::fs;
 
     #[tokio::test]
-    async fn meeting_notes_accept_utf8_text_and_reject_unusable_files() {
+    async fn workflow_files_accept_supported_utf8_and_reject_unusable_files() {
         let directory = tempfile::tempdir().unwrap();
         let notes = directory.path().join("Notes.TXT");
         fs::write(&notes, "\u{feff}试用版\n").unwrap();
-        let imported = read_meeting_notes(notes.clone(), Locale::En).await.unwrap();
+        let imported = read_text_file(notes.clone(), WORKFLOW_INPUT_MAX_BYTES, Locale::En)
+            .await
+            .unwrap();
         assert_eq!(imported.name, "Notes.TXT");
         assert_eq!(imported.content, "试用版\n");
 
@@ -223,7 +274,7 @@ mod tests {
         ] {
             fs::write(&notes, content).unwrap();
             assert_eq!(
-                read_meeting_notes(notes.clone(), Locale::En)
+                read_text_file(notes.clone(), WORKFLOW_INPUT_MAX_BYTES, Locale::En)
                     .await
                     .err()
                     .as_deref(),
@@ -233,10 +284,10 @@ mod tests {
 
         fs::File::create(&notes)
             .unwrap()
-            .set_len(MEETING_NOTES_MAX_BYTES + 1)
+            .set_len(WORKFLOW_INPUT_MAX_BYTES + 1)
             .unwrap();
         assert_eq!(
-            read_meeting_notes(notes.clone(), Locale::ZhCn)
+            read_text_file(notes.clone(), WORKFLOW_INPUT_MAX_BYTES, Locale::ZhCn)
                 .await
                 .err()
                 .as_deref(),
@@ -246,12 +297,27 @@ mod tests {
         let wrong_extension = directory.path().join("Notes.json");
         fs::write(&wrong_extension, "{}").unwrap();
         assert_eq!(
-            read_meeting_notes(wrong_extension, Locale::En)
+            read_text_file(wrong_extension, WORKFLOW_INPUT_MAX_BYTES, Locale::En)
                 .await
                 .err()
                 .as_deref(),
             Some("Choose a .txt or .md file.")
         );
+
+        for extension in ["csv", "json"] {
+            let file = directory.path().join(format!("table.{extension}"));
+            fs::write(&file, "id,name\n1,example\n").unwrap();
+            let imported = read_text_file_with_extensions(
+                file,
+                WORKFLOW_INPUT_MAX_BYTES,
+                &["txt", "md", "csv", "json"],
+                "Choose a .txt, .md, .csv or .json file.",
+                Locale::En,
+            )
+            .await
+            .unwrap();
+            assert_eq!(imported.content, "id,name\n1,example\n");
+        }
 
         fs::File::create(&notes)
             .unwrap()
@@ -263,6 +329,32 @@ mod tests {
                 .err()
                 .as_deref(),
             Some("Choose a file no larger than 16 KiB.")
+        );
+    }
+
+    #[tokio::test]
+    async fn text_exports_preserve_content_and_reject_unsupported_extensions() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("result.md");
+        let markdown = "# Result\n\nA local export.";
+        write_export(path.clone(), markdown.to_owned(), Locale::En)
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), markdown);
+
+        let unsupported = directory.path().join("result.pdf");
+        assert_eq!(
+            read_text_file_with_extensions(
+                unsupported,
+                WORKFLOW_INPUT_MAX_BYTES,
+                &["txt", "md", "csv", "json"],
+                "Choose a .txt, .md, .csv or .json file.",
+                Locale::En,
+            )
+            .await
+            .err()
+            .as_deref(),
+            Some("Choose a .txt, .md, .csv or .json file.")
         );
     }
 }

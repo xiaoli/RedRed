@@ -179,8 +179,13 @@ defmodule RedRed.Runs do
   end
 
   defp public_run(run) do
-    run = Map.put(run, "resume", Checkpoint.resume_info(run))
-    Map.delete(run, "checkpoint")
+    inputs = get_in(run, ["checkpoint", "request", "inputs"])
+    inputs = if is_map(inputs), do: inputs, else: %{}
+
+    run
+    |> Map.put("inputs", inputs)
+    |> Map.put("resume", Checkpoint.resume_info(run))
+    |> Map.delete("checkpoint")
   end
 
   defp snapshot(state, id) do
