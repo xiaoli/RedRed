@@ -1,5 +1,5 @@
 import { lazy, Suspense, useRef, useState } from 'react';
-import { AlertCircle, CheckCircle2, LoaderCircle, Play, Plus, RefreshCw, Save, Settings as SettingsIcon, Trash2, X } from 'lucide-react';
+import { AlertCircle, CheckCircle2, LoaderCircle, Play, Plug, Plus, RefreshCw, Save, Settings as SettingsIcon, Trash2, X } from 'lucide-react';
 import { asError, errorText, useMessages } from '../lib/i18n';
 import { listProviderModels, testModelConnection } from '../lib/api';
 import { createId } from '../lib/workflowFile';
@@ -8,6 +8,8 @@ import { defaultModelBaseUrl, mergeProviderModels, needsModelApiKey } from '../u
 import { LanguageSelect } from './LanguageSelect';
 import { PluginSettings } from './PluginSettings';
 import type { PluginSummary, ProviderConfig } from '../types';
+
+const localMagpieBaseUrl = 'http://127.0.0.1:3425/v1';
 
 const ThirdPartyNotices = lazy(async () => {
   const { default: notices } = await import('../../THIRD_PARTY_NOTICES.txt?raw');
@@ -37,7 +39,8 @@ type CatalogStatus =
   | { status: 'failed'; error: Error };
 
 function providerConnection(provider: ProviderDraft) {
-  return { apiKey: provider.apiKey.trim(), baseUrl: provider.baseURL?.trim() || defaultModelBaseUrl };
+  const defaultBaseUrl = provider.kind === 'local-magpie' ? localMagpieBaseUrl : defaultModelBaseUrl;
+  return { apiKey: provider.apiKey.trim(), baseUrl: provider.baseURL?.trim() || defaultBaseUrl };
 }
 
 function sameConnection(first: ProviderDraft, second: ProviderDraft): boolean {
@@ -76,15 +79,35 @@ export function Settings({ isOpen, onClose, canTryExample, onTryExample, plugins
   if (!isOpen) return null;
 
   const loadingCatalog = catalog?.status === 'pending';
-  const missingKey = editingProvider && needsModelApiKey(editingProvider.baseURL) && !editingProvider.apiKey.trim();
+  const localMagpie = editingProvider?.kind === 'local-magpie';
+  const missingKey = editingProvider && !localMagpie && needsModelApiKey(editingProvider.baseURL) && !editingProvider.apiKey.trim();
+  const needsMagpieCheck = localMagpie && !editingProvider.modelsSynced;
+
+  function connectLocalMagpie() {
+    const saved = config.providers.find(({ kind }) => kind === 'local-magpie');
+    const draft: ProviderDraft = localMagpie ? editingProvider : saved ?? {
+      kind: 'local-magpie',
+      name: 'Magpie',
+      baseURL: localMagpieBaseUrl,
+      apiKey: 'magpie-redred',
+      models: [],
+    };
+    if (!draft.name.trim()) {
+      alert(text.providerNameRequired);
+      return;
+    }
+    editProvider(draft);
+    void fetchModels(draft, true);
+  }
 
   function saveProvider(draft: ProviderDraft): ProviderConfig {
+    const { apiKey, baseUrl } = providerConnection(draft);
     const provider: ProviderConfig = {
       ...draft,
       id: draft.id ?? createId('provider'),
       name: draft.name.trim(),
-      apiKey: draft.apiKey.trim(),
-      baseURL: draft.baseURL?.trim(),
+      apiKey,
+      baseURL: draft.kind === 'local-magpie' ? baseUrl : draft.baseURL?.trim(),
     };
     if (draft.id) updateProvider(draft.id, provider);
     else addProvider(provider);
@@ -97,7 +120,7 @@ export function Settings({ isOpen, onClose, canTryExample, onTryExample, plugins
       alert(text.providerNameRequired);
       return;
     }
-    if (!tryModel && !missingKey && !editingProvider.modelsSynced && !catalog) {
+    if (needsMagpieCheck || (!tryModel && !missingKey && !editingProvider.modelsSynced && !catalog)) {
       void fetchModels(editingProvider, true);
       return;
     }
@@ -111,14 +134,17 @@ export function Settings({ isOpen, onClose, canTryExample, onTryExample, plugins
     invalidateTest();
     setCatalog({ status: 'pending' });
     try {
-      const models = await listProviderModels(providerConnection(draft));
+      const models = await listProviderModels({
+        ...providerConnection(draft),
+        verifyLocalMagpie: draft.kind === 'local-magpie' || undefined,
+      });
       if (requestId !== catalogRequestId.current) return;
       const updated = { ...draft, models: mergeProviderModels(draft.models, models), modelsSynced: true };
       setEditingProvider(save ? saveProvider(updated) : updated);
       setCatalog({ status: 'loaded', count: models.length, saved: save });
     } catch (problem) {
       if (requestId !== catalogRequestId.current) return;
-      if (save) setEditingProvider(saveProvider(draft));
+      if (save && draft.kind !== 'local-magpie') setEditingProvider(saveProvider(draft));
       setCatalog({ status: 'failed', error: asError(problem) });
     }
   }
@@ -256,6 +282,16 @@ export function Settings({ isOpen, onClose, canTryExample, onTryExample, plugins
               </button>
             </div>
 
+            <button
+              type="button"
+              disabled={loadingCatalog}
+              onClick={connectLocalMagpie}
+              className="mb-3 flex w-full items-center gap-2 rounded-lg border border-blue-200 px-3 py-2 text-left text-sm font-medium text-blue-700 hover:bg-blue-50 disabled:opacity-50"
+            >
+              <Plug aria-hidden="true" className="h-4 w-4 shrink-0" />
+              {text.connectLocalMagpie}
+            </button>
+
             {config.providers.length === 0 && (
               <div className="text-center py-8 text-gray-500 text-sm">
                 <AlertCircle className="w-8 h-8 mx-auto mb-2 text-gray-400" />
@@ -307,19 +343,21 @@ export function Settings({ isOpen, onClose, canTryExample, onTryExample, plugins
                   />
                 </div>
 
-                <div>
-                  <label htmlFor="provider-key" className="block text-sm font-medium text-gray-700 mb-1">
-                    {text.apiKey}
-                  </label>
-                  <input
-                    id="provider-key"
-                    type="password"
-                    value={editingProvider.apiKey}
-                    onChange={(e) => updateConnection({ apiKey: e.target.value })}
-                    placeholder="sk-..."
-                    className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
-                  />
-                </div>
+                {!localMagpie && (
+                  <div>
+                    <label htmlFor="provider-key" className="block text-sm font-medium text-gray-700 mb-1">
+                      {text.apiKey}
+                    </label>
+                    <input
+                      id="provider-key"
+                      type="password"
+                      value={editingProvider.apiKey}
+                      onChange={(e) => updateConnection({ apiKey: e.target.value })}
+                      placeholder="sk-..."
+                      className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    />
+                  </div>
+                )}
 
                 <div>
                   <label htmlFor="provider-url" className="block text-sm font-medium text-gray-700 mb-1">
@@ -330,11 +368,11 @@ export function Settings({ isOpen, onClose, canTryExample, onTryExample, plugins
                     type="text"
                     value={editingProvider.baseURL || ''}
                     onChange={(e) => updateConnection({ baseURL: e.target.value })}
-                    placeholder={defaultModelBaseUrl}
+                    placeholder={localMagpie ? localMagpieBaseUrl : defaultModelBaseUrl}
                     className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
                   />
                   <p className="text-xs text-gray-500 mt-1">
-                    {text.baseUrlHint}
+                    {localMagpie ? text.localMagpieHint : text.baseUrlHint}
                   </p>
                 </div>
 
@@ -369,7 +407,8 @@ export function Settings({ isOpen, onClose, canTryExample, onTryExample, plugins
                   {loadingCatalog && <p role="status" className="mb-2 text-sm text-blue-700">{text.fetchingModels}</p>}
                   {catalog?.status === 'loaded' && (
                     <p role="status" className="mb-2 text-sm text-slate-600">
-                      {text.modelsFetched(catalog.count)}{!catalog.saved && ` ${text.saveModelList}`}
+                      {localMagpie && catalog.count === 0 ? text.localMagpieNoModels : text.modelsFetched(catalog.count)}
+                      {!catalog.saved && ` ${text.saveModelList}`}
                     </p>
                   )}
                   {catalog?.status === 'failed' && (
@@ -393,7 +432,7 @@ export function Settings({ isOpen, onClose, canTryExample, onTryExample, plugins
                             <button
                               type="button"
                               aria-label={text.testModelConnection(model.name)}
-                              disabled={loadingCatalog || !!missingKey || connectionTest?.status === 'pending'}
+                              disabled={loadingCatalog || !!missingKey || needsMagpieCheck || connectionTest?.status === 'pending'}
                               onClick={() => void handleTestModel(model.id)}
                               className="rounded border border-blue-200 px-2 py-1 text-xs text-blue-700 hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-50"
                             >
@@ -443,7 +482,7 @@ export function Settings({ isOpen, onClose, canTryExample, onTryExample, plugins
                       </div>
                     ))}
 
-                    {editingProvider.models.length === 0 && (
+                    {editingProvider.models.length === 0 && !(localMagpie && catalog?.status === 'loaded') && (
                       <div className="text-center py-4 text-gray-500 text-sm">
                         {text.noModels}
                       </div>

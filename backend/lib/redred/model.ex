@@ -7,6 +7,7 @@ defmodule RedRed.Model do
   @max_agent_knowledge_bytes 32 * 1024
   @default_url "https://api.openai.com/v1"
   @anthropic_host "api.anthropic.com"
+  @magpie_probe_timeout 2_000
   @catalog_timeout 20_000
   @catalog_pages 10
   @openai_non_chat_prefixes ~w(text-embedding- text-moderation- omni-moderation- gpt-image- chatgpt-image- dall-e- whisper- tts- sora- gpt-realtime computer-use-preview)
@@ -29,6 +30,7 @@ defmodule RedRed.Model do
 
   def list_models(config) do
     with {:ok, url, headers} <- provider_endpoint(config, "/models"),
+         :ok <- verify_catalog_provider(config["verifyLocalMagpie"], url),
          headers = catalog_headers(url.host, headers),
          deadline = System.monotonic_time(:millisecond) + @catalog_timeout,
          {:ok, entries} <- model_pages(url, headers, deadline, @catalog_pages, nil, []),
@@ -300,6 +302,26 @@ defmodule RedRed.Model do
     )
     |> response()
   end
+
+  defp verify_catalog_provider(
+         true,
+         %URI{scheme: "http", host: host, path: "/v1/models", query: nil} = url
+       )
+       when host in ["127.0.0.1", "localhost", "::1"] do
+    case request_provider(:get, %{url | path: "/api/hello"}, [], @magpie_probe_timeout) do
+      {:ok, %{"name" => "magpie"}} ->
+        :ok
+
+      {:error, %{kind: kind}} when kind in ["network", "timeout"] ->
+        {:error, %{kind: "localMagpieUnavailable"}}
+
+      _ ->
+        {:error, %{kind: "localMagpieWrongService"}}
+    end
+  end
+
+  defp verify_catalog_provider(true, _url), do: {:error, %{kind: "invalidLocalMagpieUrl"}}
+  defp verify_catalog_provider(_, _url), do: :ok
 
   defp catalog_headers(@anthropic_host, headers),
     do: [{"anthropic-version", "2026-10-21"} | headers]

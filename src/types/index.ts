@@ -2,6 +2,7 @@
 export interface ProviderConfig {
   id: string;
   name: string;
+  kind?: 'local-magpie';
   apiKey: string;
   baseURL?: string;
   models: ModelInfo[];

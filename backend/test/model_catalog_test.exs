@@ -75,6 +75,67 @@ defmodule RedRed.ModelCatalogTest do
              catalog_request(%{"baseUrl" => "http://localhost:42025/missing"})
   end
 
+  test "local Magpie is identified before fetching models from its configured port" do
+    Req.default_options(
+      plug: fn conn ->
+        assert conn.method == "GET"
+        assert conn.host == "127.0.0.1"
+        assert conn.port == 42025
+
+        case conn.request_path do
+          "/api/hello" ->
+            assert get_req_header(conn, "authorization") == []
+            send(self(), :magpie_identified)
+            json(conn, %{name: "magpie", version: "fixture"})
+
+          "/v1/models" ->
+            assert_received :magpie_identified
+            assert get_req_header(conn, "authorization") == ["Bearer magpie-redred"]
+            json(conn, %{data: [%{id: "group/workflows", display_name: "Workflows"}]})
+        end
+      end
+    )
+
+    assert {200, [%{"id" => "group/workflows", "name" => "Workflows"}]} =
+             catalog_request(%{
+               "baseUrl" => "http://127.0.0.1:42025/v1/",
+               "apiKey" => "magpie-redred",
+               "verifyLocalMagpie" => true
+             })
+  end
+
+  test "the local Magpie shortcut reports offline, unrelated and remote endpoints" do
+    Req.default_options(
+      plug: fn conn ->
+        assert conn.host == "127.0.0.1"
+        assert conn.request_path == "/api/hello"
+
+        case conn.port do
+          42025 -> Req.Test.transport_error(conn, :econnrefused)
+          42026 -> json(conn, %{name: "another-service"})
+        end
+      end
+    )
+
+    assert {422, %{"kind" => "localMagpieUnavailable"}} =
+             catalog_request(%{
+               "baseUrl" => "http://127.0.0.1:42025/v1",
+               "verifyLocalMagpie" => true
+             })
+
+    assert {422, %{"kind" => "localMagpieWrongService"}} =
+             catalog_request(%{
+               "baseUrl" => "http://127.0.0.1:42026/v1",
+               "verifyLocalMagpie" => true
+             })
+
+    assert {422, %{"kind" => "invalidLocalMagpieUrl"}} =
+             catalog_request(%{
+               "baseUrl" => "http://magpie.example:3425/v1",
+               "verifyLocalMagpie" => true
+             })
+  end
+
   test "the Claude catalog follows authenticated cursor pages" do
     Req.default_options(
       plug: fn conn ->

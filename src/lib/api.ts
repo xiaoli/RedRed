@@ -100,7 +100,7 @@ export function testModelConnection(config: ProviderConnection & { modelId: stri
   });
 }
 
-export function listProviderModels(config: ProviderConnection) {
+export function listProviderModels(config: ProviderConnection & { verifyLocalMagpie?: boolean }) {
   return invoke<Pick<ModelInfo, 'id' | 'name'>[]>('list_provider_models', { config }).catch((problem: unknown) => {
     throw providerError(problem, true);
   });
