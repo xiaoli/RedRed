@@ -266,6 +266,7 @@ defmodule RedRed.BackgroundRunTest do
     server = serve({RedRed.Router, "test-token"})
     payload = workflow(model, "run-elixir-" <> String.duplicate("d", 32))
     payload = put_in(payload, [:request, :inputs], %{in: "Local research source"})
+
     payload =
       update_in(payload, [:request, :nodes], fn nodes ->
         Enum.map(nodes, fn
@@ -276,6 +277,7 @@ defmodule RedRed.BackgroundRunTest do
             node
         end)
       end)
+
     id = payload.run.id
 
     assert %{status: 202, body: %{"inputs" => %{"in" => "Local research source"}}} =
@@ -283,6 +285,7 @@ defmodule RedRed.BackgroundRunTest do
 
     assert_receive {:model_request, agent, _request}, 1_000
     send(agent, :reply)
+
     assert %{"status" => "completed", "inputs" => %{"in" => "Local research source"}} =
              terminal_snapshot(server, id)
 
@@ -367,6 +370,101 @@ defmodule RedRed.BackgroundRunTest do
     send(stream, :close)
     send(blocked, :finish)
     refute_receive {:model_request, _, _}, 150
+  end
+
+  test "planning produces a runnable review loop without loading project resources" do
+    model = serve({ModelFixture, self()})
+    server = serve({RedRed.Router, "test-token"})
+    goal = "根据会议记录整理行动清单，核对后退回更正。"
+
+    payload = %{
+      goal: goal,
+      locale: "zh-CN",
+      config: %{
+        baseUrl: model,
+        modelId: "planner",
+        apiKey: "fixture-key",
+        pluginIds: ["missing-plugin"],
+        knowledgeReferences: [%{name: "Project notes", content: "Not part of the goal"}]
+      }
+    }
+
+    assert %{status: 401} = Req.post!(server <> "/v1/workflow-plan", json: payload, retry: false)
+
+    plan = Task.async(fn -> request(server, :post, "/v1/workflow-plan", json: payload) end)
+    assert_receive {:model_request, model_request, %{"model" => "planner"} = completion}, 2_000
+    assert user_input(completion) == goal
+    refute Map.has_key?(completion, "tools")
+    refute JSON.encode!(completion) =~ "Project notes"
+    send(model_request, {:reply, "```json\n#{JSON.encode!(checklist_plan())}\n```"})
+
+    assert %{status: 200, body: %{"result" => draft}} = Task.await(plan, 2_000)
+    assert draft["metadata"]["name"] == "试用发布行动清单"
+    assert Enum.map(draft["nodes"], & &1["position"]["y"]) == [0, 210, 420, 630, 840]
+
+    assert %{"accepted" => %{"type" => "boolean"}, "feedback" => %{"type" => "string"}} =
+             node(draft, "review")["data"]["outputSchema"]["properties"]
+
+    refute inspect(draft) =~ "fixture-key"
+    assert %{body: %{"workflows" => []}} = request(server, :get, "/v1/workspace")
+    assert %{body: %{"runs" => []}} = request(server, :get, "/v1/runs")
+
+    nodes =
+      Enum.map(draft["nodes"], fn
+        %{"id" => id, "type" => "agent"} = agent ->
+          update_in(agent["data"], &Map.merge(&1, %{"baseUrl" => model, "modelId" => id}))
+
+        node ->
+          node
+      end)
+
+    id = "run-elixir-0000000000000000000000000000000c"
+    run = %{id: id, workflowId: "generated-checklist", workflowName: draft["metadata"]["name"]}
+    inputs = %{"brief" => "演示环境由小周检查，周二 16:00 截止。"}
+
+    payload = %{
+      run: run,
+      locale: "en",
+      request: %{nodes: nodes, edges: draft["edges"], inputs: inputs}
+    }
+
+    assert %{status: 202} = request(server, :post, "/v1/runs", json: payload)
+    reply_to_agent("draft", @starter_checklist)
+    reply_to_agent("review", JSON.encode!(%{accepted: false, feedback: @review_feedback}))
+    assert reply_to_agent("draft", @approved_checklist) =~ @review_feedback
+    reply_to_agent("review", ~s({"accepted":true,"feedback":""}))
+
+    run = terminal_snapshot(server, id)
+    assert run["status"] == "completed"
+    assert node(run, "checklist")["result"]["output"] == @approved_checklist
+  end
+
+  test "planning rejects malformed JSON, unbounded cycles and resource assignments" do
+    model = serve({ModelFixture, self()})
+    server = serve({RedRed.Router, "test-token"})
+
+    payload = %{
+      goal: "Draft a checklist",
+      locale: "en",
+      config: %{baseUrl: model, modelId: "planner"}
+    }
+
+    plan = checklist_plan()
+
+    cycle =
+      update_in(plan["nodes"], fn nodes ->
+        Enum.map(nodes, &Map.delete(&1, "maxReviewRounds"))
+      end)
+
+    resources = Map.put(plan, "pluginIds", ["file-tools"])
+
+    for reply <- ["invalid JSON", JSON.encode!(cycle), JSON.encode!(resources)] do
+      result = Task.async(fn -> request(server, :post, "/v1/workflow-plan", json: payload) end)
+      assert_receive {:model_request, model_request, _completion}, 2_000
+      send(model_request, {:reply, reply})
+      assert %{status: 200, body: %{"error" => error}} = Task.await(result, 2_000)
+      assert is_binary(error)
+    end
   end
 
   test "clients can leave and reconnect to a run before it completes", %{tmp_dir: directory} do
@@ -1307,6 +1405,29 @@ defmodule RedRed.BackgroundRunTest do
   end
 
   defp start_meeting, do: start_example(@meeting_example)
+
+  defp checklist_plan do
+    example = File.read!(@checklist_example) |> JSON.decode!()
+
+    nodes =
+      Enum.map(example["nodes"], fn node ->
+        Map.merge(
+          Map.take(node, ~w(id type)),
+          Map.take(node["data"], ~w(label role systemPrompt field maxReviewRounds))
+        )
+      end)
+
+    edges =
+      Enum.map(example["edges"], fn edge ->
+        link = Map.take(edge, ~w(source target))
+        if edge["sourceHandle"], do: Map.put(link, "branch", edge["sourceHandle"]), else: link
+      end)
+
+    Map.merge(Map.take(example["metadata"], ~w(name description)), %{
+      "nodes" => nodes,
+      "edges" => edges
+    })
+  end
 
   defp start_example(file) do
     model = serve({ModelFixture, self()})

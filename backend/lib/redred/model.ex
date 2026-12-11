@@ -39,6 +39,27 @@ defmodule RedRed.Model do
     end
   end
 
+  def generate_json(config, instruction, input, schema, locale) do
+    with {:ok, validator} <- build_validator(schema),
+         {:ok, connection} <- connection(config),
+         messages = messages(%{"systemPrompt" => instruction}, input, [], schema, locale),
+         {:ok, message} <- complete(connection, messages, 90_000),
+         {:ok, %{"jsonOutput" => value}} <- agent_result(unwrap_json(message), validator, []) do
+      {:ok, value}
+    else
+      {:error, reason} -> {:error, explain(reason, locale)}
+    end
+  end
+
+  defp unwrap_json(%{"content" => content} = message) when is_binary(content) do
+    case Regex.run(~r/\A```(?:json)?[ \t]*\R(.*)\R```\z/is, String.trim(content)) do
+      [_, json] -> %{message | "content" => json}
+      _ -> message
+    end
+  end
+
+  defp unwrap_json(message), do: message
+
   def validate_output_schema(schema, locale) do
     with true <- is_map(schema),
          {:ok, _} <- build_validator(schema) do

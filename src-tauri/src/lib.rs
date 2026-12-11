@@ -2,7 +2,7 @@ mod elixir_backend;
 mod files;
 mod locale;
 
-use elixir_backend::{Error, Service};
+use elixir_backend::{Error, Service, AGENT_PREVIEW, WORKFLOW_PLAN};
 use locale::Locale;
 use reqwest::Method;
 use serde_json::{json, Value};
@@ -105,9 +105,26 @@ async fn execute_agent_node(
 ) -> Result<Value, String> {
     backend
         .preview(
+            AGENT_PREVIEW,
             json!({
                 "config": config, "input": user_message, "projectId": project_id, "locale": locale
             }),
+            locale,
+        )
+        .await
+}
+
+#[tauri::command]
+async fn plan_workflow(
+    backend: State<'_, Service>,
+    config: Value,
+    goal: String,
+    locale: Locale,
+) -> Result<Value, String> {
+    backend
+        .preview(
+            WORKFLOW_PLAN,
+            json!({ "config": config, "goal": goal, "locale": locale }),
             locale,
         )
         .await
@@ -408,6 +425,7 @@ pub fn run() {
             uninstall_plugin,
             validate_agent_output_schema,
             execute_agent_node,
+            plan_workflow,
             test_model_connection,
             list_provider_models,
             start_workflow,

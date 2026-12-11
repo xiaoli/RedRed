@@ -2,7 +2,7 @@ import { invoke, isTauri } from '@tauri-apps/api/core';
 import { useSystemStore } from '../stores/useSystemStore';
 import type { AgentNodeData, AgentResult, ModelInfo, PluginSummary, Workflow, WorkflowRun, WorkflowRunHistory } from '../types';
 import { LocalizedError, getLocale, getMessages } from './i18n';
-import { createId, parseWorkflow, serializeWorkflow } from './workflowFile';
+import { createId, normalizeWorkflow, parseWorkflow, serializeWorkflow } from './workflowFile';
 import type { WorkflowRunOptions } from './workflowLinks';
 
 function agentConfig(data: AgentNodeData, allowUnavailableModel = false) {
@@ -71,6 +71,22 @@ export function validateAgentOutputSchema(schema: Record<string, unknown>) {
 
 export function executeAgent(data: AgentNodeData, userMessage: string, projectId: string) {
   return invoke<AgentResult>('execute_agent_node', { config: agentConfig(data), userMessage, projectId, locale: getLocale() });
+}
+
+export async function planWorkflow(modelId: string, goal: string) {
+  const selected = useSystemStore.getState().getModelById(modelId);
+  if (!selected) throw new LocalizedError(({ workflowPlanner }) => workflowPlanner.modelUnavailable);
+
+  const config = {
+    modelId: selected.model.id,
+    apiKey: selected.provider.apiKey.trim(),
+    baseUrl: selected.provider.baseURL?.trim() || undefined,
+  };
+  const workflow = normalizeWorkflow(await invoke('plan_workflow', { config, goal, locale: getLocale() }));
+  const nodes = workflow.nodes.map((node) => node.type === 'agent'
+    ? { ...node, data: { ...node.data, modelId } }
+    : node);
+  return { ...workflow, nodes };
 }
 
 type ProviderConnection = { apiKey: string; baseUrl?: string };

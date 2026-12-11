@@ -50,7 +50,8 @@ export function buildProjectCanvas(
   for (const workflow of visibleWorkflows) {
     const target: WorkflowSelection = { kind: example ? 'example' : 'workflow', id: workflow.id };
     const local = workflowBounds(workflow, (id) => measurements.get(canvasNodeId(target, id)));
-    const savedPosition = example ? null : layout.placements[placementKey(workflow.id)]?.position;
+    const saved = example ? undefined : layout.placements[placementKey(workflow.id)];
+    const savedPosition = saved?.position;
     const placement = savedPosition ?? placeFrame(local, occupied, 1650, 52);
     const rect = moveRect(local, placement);
     occupied.push(rect);
@@ -58,7 +59,7 @@ export function buildProjectCanvas(
     const workflowId = frameId(target);
     const byId = new Map(workflow.nodes.map((node) => [node.id, node]));
     const labels = new Map(workflow.nodes.map((node) => [node.id, node.data.label || canvas.types[node.type]]));
-    const ports = (type: 'input' | 'output') => example ? undefined : workflow.nodes.flatMap((node) => node.type === type
+    const ports = (type: 'input' | 'output') => example || saved?.draft ? undefined : workflow.nodes.flatMap((node) => node.type === type
       ? [{ id: canvasNodeId(target, node.id), label: labels.get(node.id)! }]
       : []);
 

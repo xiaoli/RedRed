@@ -12,7 +12,7 @@ export interface WorkflowLink {
   to: WorkflowPort;
 }
 
-export type LinkError = 'missingPort' | 'differentProject' | 'occupiedInput' | 'cycle';
+export type LinkError = 'missingPort' | 'differentProject' | 'occupiedInput' | 'cycle' | 'draftWorkflow';
 type Placements = Readonly<Record<string, WorkflowPlacement>>;
 
 export function validateLink(
@@ -26,8 +26,10 @@ export function validateLink(
   if (!source?.nodes.some(({ id, type }) => id === from.nodeId && type === 'output') ||
     !target?.nodes.some(({ id, type }) => id === to.nodeId && type === 'input')) return 'missingPort';
 
-  const projectId = placements[placementKey(source.id)]?.projectId;
-  if (!projectId || placements[placementKey(target.id)]?.projectId !== projectId) return 'differentProject';
+  const sourcePlacement = placements[placementKey(source.id)];
+  const targetPlacement = placements[placementKey(target.id)];
+  if (!sourcePlacement || targetPlacement?.projectId !== sourcePlacement.projectId) return 'differentProject';
+  if (sourcePlacement.draft || targetPlacement.draft) return 'draftWorkflow';
   if (target.edges.some((edge) => edge.target === to.nodeId) ||
     links.some((link) => link.to.workflowId === to.workflowId && link.to.nodeId === to.nodeId)) return 'occupiedInput';
 

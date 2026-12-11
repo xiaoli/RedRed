@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { BookOpen, Copy, Download, FolderOpen, History, PackagePlus, PanelLeft, Play, Plus, Settings, TestTube2, X } from 'lucide-react';
+import { BookOpen, Copy, Download, FolderOpen, History, PackagePlus, PanelLeft, Play, Plus, Settings, Sparkles, TestTube2, X } from 'lucide-react';
 import { ReactFlowProvider } from '@xyflow/react';
 import { AgentTester } from './components/AgentTester';
 import { FlowEditor } from './components/FlowEditor';
@@ -10,6 +10,7 @@ import { ProjectSettings } from './components/ProjectSettings';
 import { Settings as SettingsPanel } from './components/Settings';
 import { WorkflowDialog } from './components/WorkflowDialog';
 import { WorkflowHistoryDialog } from './components/WorkflowHistoryDialog';
+import { WorkflowPlannerDialog } from './components/WorkflowPlannerDialog';
 import { WorkflowRunPanel } from './components/WorkflowRunPanel';
 import { WorkspaceSidebar } from './components/WorkspaceSidebar';
 import { useKnowledgeDocuments } from './hooks/useKnowledgeDocuments';
@@ -31,13 +32,14 @@ type WorkspaceDialog = { mode: 'project'; id?: string } | { mode: 'workflow'; id
 function App() {
   const locale = useLocaleStore((state) => state.locale);
   const messages = useMessages();
-  const { canvas, common, node: nodeMessages, run, workspace, workflows, projects: projectText } = messages;
+  const { canvas, common, node: nodeMessages, run, workspace, workflows, projects: projectText, workflowPlanner } = messages;
   const { selection, workflows: savedWorkflows, loading, loadError, saving, saveError, initialize, retrySave, openSelection, editCanvas, updateNodeData } = useWorkflowStore();
   const { projects, placements, links } = useWorkflowStore((state) => state.workspace);
   const systemConfig = useSystemStore((state) => state.config);
   const currentWorkflow = useWorkflowStore((state) => getSelectedWorkflow(state, locale));
   const [showLibrary, setShowLibrary] = useState(true);
   const [workspaceDialog, setWorkspaceDialog] = useState<WorkspaceDialog | null>(null);
+  const [showPlanner, setShowPlanner] = useState(false);
   const [focusRequest, setFocusRequest] = useState<{ target: WorkspaceSelection } | null>(null);
   const [showFrame, setShowFrame] = useState(true);
   const [showSettings, setShowSettings] = useState(false);
@@ -68,12 +70,14 @@ function App() {
   const currentProjectId = selection?.kind === 'project' ? selection.id : isExample ? examplesProjectId : currentWorkflow && placements[placementKey(currentWorkflow.id)]?.projectId;
   const activeCanvasProjectId = currentProjectId ?? personalProjectId;
   const currentProjectName = currentProjectId === examplesProjectId ? projectText.examples : projectChoices.find(({ id }) => id === currentProjectId)?.name;
+  const selectedDraft = currentWorkflow && placements[placementKey(currentWorkflow.id)]?.draft;
   const selectedProject = selection?.kind === 'project' ? projects.find(({ id }) => id === selection.id) : undefined;
   const knowledgeProjectId = currentProjectId === examplesProjectId || loadError ? undefined : currentProjectId;
   const knowledgeLibrary = useKnowledgeDocuments(showKnowledge || selectedNode?.type === 'agent' ? knowledgeProjectId : undefined);
   const projectGraph = useMemo(() => {
     if (!selectedProject || !currentProjectName) return;
-    const workflows = savedWorkflows.filter(({ id }) => placements[placementKey(id)]?.projectId === selectedProject.id);
+    const allWorkflows = savedWorkflows.filter(({ id }) => placements[placementKey(id)]?.projectId === selectedProject.id);
+    const workflows = allWorkflows.filter(({ id }) => !placements[placementKey(id)].draft);
     const projectLinks = links.filter(({ from }) => placements[placementKey(from.workflowId)]?.projectId === selectedProject.id);
     const errors = new Map(projectLinks.flatMap((link) => {
       const error = validateLink(link, workflows, placements, projectLinks.filter(({ id }) => id !== link.id));
@@ -81,11 +85,14 @@ function App() {
     }));
     const run = errors.size ? undefined : compileProjectRun(frameId({ kind: 'project', id: selectedProject.id }), currentProjectName,
       workflows.slice().reverse(), projectLinks, placements, selectedProject.queue === 'priority');
-    return { workflows, links: projectLinks, errors, run };
+    return { count: allWorkflows.length, workflows, links: projectLinks, errors, run };
   }, [selectedProject, savedWorkflows, currentProjectName, placements, links]);
   const projectSchedulePlans = useMemo(() => projects.flatMap((project) => {
     if (!project.dailyAt) return [];
-    const projectWorkflows = savedWorkflows.filter(({ id }) => placements[placementKey(id)]?.projectId === project.id);
+    const projectWorkflows = savedWorkflows.filter(({ id }) => {
+      const placement = placements[placementKey(id)];
+      return placement?.projectId === project.id && !placement.draft;
+    });
     if (!projectWorkflows.length) return [];
     const projectLinks = links.filter(({ from }) => placements[placementKey(from.workflowId)]?.projectId === project.id);
     const invalidLink = projectLinks.some((link) => validateLink(link, projectWorkflows, placements, projectLinks.filter(({ id }) => id !== link.id)));
@@ -142,7 +149,7 @@ function App() {
   }, [initialize, refreshPlugins]);
 
   useEffect(() => {
-    if (loading || loadError) return;
+    if (loading || loadError || saving || saveError) return;
     const timeout = window.setTimeout(() => {
       void syncProjectSchedules(projectSchedulePlans).catch((problem) => {
         const error = asError(problem);
@@ -153,7 +160,7 @@ function App() {
       });
     }, 400);
     return () => window.clearTimeout(timeout);
-  }, [loading, loadError, projectSchedulePlans, systemConfig, locale]);
+  }, [loading, loadError, saving, saveError, projectSchedulePlans, systemConfig, locale]);
 
   function changeSelection(action: () => void, focus = false, preserveRun = false) {
     if (execution.isActive() && !preserveRun) return;
@@ -328,6 +335,9 @@ function App() {
               <Plus className="h-4 w-4" /> {workspace.addNode}
             </button>
           </div>}
+          <button type="button" onClick={() => setShowPlanner(true)} disabled={!canManage} className={button}>
+            <Sparkles aria-hidden="true" className="h-4 w-4 text-blue-600" /> {workflowPlanner.open}
+          </button>
           <button onClick={() => void handleFile('import')} disabled={!canManage} className={button}>
             <FolderOpen className="h-4 w-4" /> {workspace.importWorkflow}
           </button>
@@ -389,7 +399,7 @@ function App() {
               <FlowEditor
                 projectId={activeCanvasProjectId}
                 locked={running || fileBusy || !!loadError}
-                historyBlocked={showSettings || showRunHistory || showKnowledge || !!workspaceDialog || !!testAgent}
+                historyBlocked={showSettings || showRunHistory || showKnowledge || showPlanner || !!workspaceDialog || !!testAgent}
                 selection={selection}
                 selectedNodeId={selectedNodeId}
                 focusRequest={focusRequest}
@@ -414,7 +424,7 @@ function App() {
             </div>
             {selectedProject && projectGraph && (
               <>
-                <p className="text-sm text-slate-600">{projectText.workflowCount(projectGraph.workflows.length)}</p>
+                <p className="text-sm text-slate-600">{projectText.workflowCount(projectGraph.count)}</p>
                 <div className="flex flex-wrap gap-2">
                   <button type="button" disabled={!canManage} onClick={() => setWorkspaceDialog({ mode: 'workflow', projectId: selectedProject.id })} className={button}>
                     <Plus className="h-4 w-4" /> {workflows.new}
@@ -431,6 +441,20 @@ function App() {
             {currentWorkflow?.metadata.description && <p className="break-words text-sm text-slate-600">{currentWorkflow.metadata.description}</p>}
             {selection.kind === 'workflow' && (
               <>
+                {selectedDraft && (
+                  <div className="space-y-2 rounded-lg border border-blue-100 bg-blue-50 p-3">
+                    <h3 className="text-sm font-semibold text-slate-900">{workflowPlanner.draft}</h3>
+                    <p className="text-xs leading-5 text-slate-700">{workflowPlanner.activationHint}</p>
+                    <button
+                      type="button"
+                      disabled={!canManage || !currentWorkflow.nodes.length}
+                      onClick={() => useWorkflowStore.getState().activateWorkflow(selection.id)}
+                      className={button}
+                    >
+                      {workflowPlanner.activate}
+                    </button>
+                  </div>
+                )}
                 <label className="block space-y-1.5 text-xs font-medium text-slate-600">
                   <span>{workflows.priority}</span>
                   <select
@@ -582,6 +606,22 @@ function App() {
           library={knowledgeLibrary} savingProject={saving} onClose={() => setShowKnowledge(false)} />
       )}
       {showRunHistory && <WorkflowHistoryDialog liveRun={execution.run} onResume={resumeRun} onClose={() => setShowRunHistory(false)} fileBusy={fileBusy} onFileBusyChange={setFileBusy} />}
+      {showPlanner && (
+        <WorkflowPlannerDialog
+          projects={projectChoices}
+          initialProjectId={currentProjectId && currentProjectId !== examplesProjectId ? currentProjectId : personalProjectId}
+          onClose={() => setShowPlanner(false)}
+          onSettings={() => {
+            setShowPlanner(false);
+            setShowSettings(true);
+          }}
+          onSave={(draft, projectId) => {
+            if (!canManage || execution.isActive()) return;
+            changeSelection(() => useWorkflowStore.getState().saveWorkflowDraft(draft, projectId), true);
+            setShowPlanner(false);
+          }}
+        />
+      )}
       {workspaceDialog && (
         <WorkflowDialog
           mode={workspaceDialog.mode}

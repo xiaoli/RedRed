@@ -2,6 +2,7 @@ defmodule RedRed.Router do
   use Plug.Router, copy_opts_to_assign: :redred_endpoint_token
 
   alias RedRed.{Model, Plugins, Runs, Schedules, Workflow, Workspace}
+  alias RedRed.Workflow.Planner
 
   @preview_heartbeat_ms 1_000
 
@@ -54,6 +55,20 @@ defmodule RedRed.Router do
 
   post "/v1/agent-preview" do
     preview_agent(conn, conn.body_params)
+  end
+
+  post "/v1/workflow-plan" do
+    case conn.body_params do
+      %{"config" => config, "goal" => goal, "locale" => locale}
+      when is_map(config) and is_binary(goal) and locale in ["en", "zh-CN"] ->
+        failure =
+          RedRed.Locale.text(locale, "Workflow planning stopped unexpectedly.", "工作流规划意外停止。")
+
+        with_preview(conn, failure, fn -> Planner.generate(config, goal, locale) end)
+
+      _ ->
+        reply(conn, 422, %{error: "invalidWorkflowPlan"})
+    end
   end
 
   post "/v1/output-schema" do
@@ -212,14 +227,10 @@ defmodule RedRed.Router do
            Workspace.call({:agent_resources, config, payload["projectId"], locale}),
          true <- Model.valid_agent_config?(config, plugins, nil) do
       selected = Plugins.for_agent(config, plugins)
-      conn = conn |> json_headers() |> send_chunked(200)
-      task = Task.async(fn -> Model.run_agent(config, input, selected, locale) end)
 
-      try do
-        await_preview(conn, task, locale)
-      after
-        Task.shutdown(task, :brutal_kill)
-      end
+      with_preview(conn, preview_failed(locale), fn ->
+        Model.run_agent(config, input, selected, locale)
+      end)
     else
       {:error, _} = error -> respond(conn, error)
       _ -> invalid_preview(conn)
@@ -230,19 +241,30 @@ defmodule RedRed.Router do
 
   defp invalid_preview(conn), do: reply(conn, 422, %{error: "invalidAgentPreview"})
 
-  defp await_preview(conn, task, locale) do
-    case Task.yield(task, @preview_heartbeat_ms) do
-      {:ok, {:ok, result}} -> preview_result(conn, %{result: result})
-      {:ok, {:error, reason}} -> preview_result(conn, %{error: reason})
-      {:exit, _} -> preview_result(conn, %{error: preview_failed(locale)})
-      nil -> keep_preview_open(conn, task, locale)
+  defp with_preview(conn, failure, work) do
+    conn = conn |> json_headers() |> send_chunked(200)
+    task = Task.async(work)
+
+    try do
+      await_preview(conn, task, failure)
+    after
+      Task.shutdown(task, :brutal_kill)
     end
   end
 
-  defp keep_preview_open(conn, task, locale) do
+  defp await_preview(conn, task, failure) do
+    case Task.yield(task, @preview_heartbeat_ms) do
+      {:ok, {:ok, result}} -> preview_result(conn, %{result: result})
+      {:ok, {:error, reason}} -> preview_result(conn, %{error: reason})
+      {:exit, _} -> preview_result(conn, %{error: failure})
+      nil -> keep_preview_open(conn, task, failure)
+    end
+  end
+
+  defp keep_preview_open(conn, task, failure) do
     # JSON permits leading whitespace. A closed client stops the preview task.
     case chunk(conn, " ") do
-      {:ok, conn} -> await_preview(conn, task, locale)
+      {:ok, conn} -> await_preview(conn, task, failure)
       {:error, _} -> conn
     end
   end

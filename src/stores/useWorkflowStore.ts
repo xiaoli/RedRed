@@ -34,6 +34,8 @@ interface WorkflowStore extends WorkflowLibraryContents {
   setProjectSchedule: (id: string, dailyAt: string | null) => void;
   setProjectScheduleInput: (id: string, inputId: string, value: string) => void;
   createWorkflow: (name: string, projectId: string) => void;
+  saveWorkflowDraft: (workflow: Workflow, projectId: string) => void;
+  activateWorkflow: (id: string) => void;
   importWorkflow: (workflow: Workflow) => void;
   copyWorkflow: (selection: WorkflowSelection) => void;
   updateWorkflow: (id: string, name: string, projectId: string) => void;
@@ -135,12 +137,15 @@ export const useWorkflowStore = create<WorkflowStore>()((set, get) => {
     void retrySave();
   }
 
-  function addWorkflow(workflow: Workflow, projectId: string) {
+  function addWorkflow(workflow: Workflow, projectId: string, draft?: true) {
     const { workflows, loading, loadError, workspace } = get();
     if (loading || loadError) return;
     const nextWorkflows = [workflow, ...workflows];
     const destination = workspace.projects.some(({ id }) => id === projectId) ? projectId : personalProjectId;
-    const placements = { ...workspace.placements, [placementKey(workflow.id)]: { projectId: destination, position: null, priority: 0 } };
+    const placements = {
+      ...workspace.placements,
+      [placementKey(workflow.id)]: { projectId: destination, position: null, priority: 0, draft },
+    };
     commit({
       workflows: nextWorkflows,
       selection: { kind: 'workflow', id: workflow.id },
@@ -266,6 +271,23 @@ export const useWorkflowStore = create<WorkflowStore>()((set, get) => {
       }, projectId);
     },
 
+    saveWorkflowDraft: (workflow, projectId) => {
+      const { workflows, workspace } = get();
+      if (workflows.some(({ id }) => id === workflow.id) ||
+          !workspace.projects.some((project) => project.id === projectId)) return;
+      const name = uniqueName(workflow.metadata.name, workflows, getLocale());
+      addWorkflow({ ...workflow, metadata: { ...workflow.metadata, name } }, projectId, true);
+    },
+
+    activateWorkflow: (id) => {
+      const { workspace, loading, loadError } = get();
+      const key = placementKey(id);
+      const placement = workspace.placements[key];
+      if (loading || loadError || !placement?.draft) return;
+      const placements = { ...workspace.placements, [key]: { ...placement, draft: undefined } };
+      commit({ workspace: { ...workspace, placements } });
+    },
+
     importWorkflow: (workflow) => {
       const state = get();
       const { workflows } = state;
@@ -291,7 +313,7 @@ export const useWorkflowStore = create<WorkflowStore>()((set, get) => {
         ...copy,
         id: createId('workflow'),
         metadata: { ...copy.metadata, name: uniqueName(name, workflows, locale), createdAt: now, updatedAt: now },
-      }, targetProject(state, selection));
+      }, targetProject(state, selection), state.workspace.placements[placementKey(workflow.id)]?.draft);
     },
 
     updateWorkflow: (id, name, projectId) => {

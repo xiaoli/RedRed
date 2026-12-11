@@ -20,6 +20,7 @@ export interface WorkflowPlacement {
   projectId: string;
   position: XYPosition | null;
   priority: number;
+  draft?: true;
 }
 
 export interface WorkspaceLayout {
@@ -103,7 +104,7 @@ export function normalizeWorkspace(value: unknown, workflows: Workflow[]): Works
     ids.add(personalProjectId);
   }
   const savedPlacements = record(data.placements);
-  const placements = Object.fromEntries(workflows.map(({ id }) => {
+  const placements = Object.fromEntries<WorkflowPlacement>(workflows.map(({ id }) => {
     const key = placementKey(id);
     const saved = record(savedPlacements[key]);
     const projectId = typeof saved.projectId === 'string' && ids.has(saved.projectId) ? saved.projectId : null;
@@ -111,6 +112,7 @@ export function normalizeWorkspace(value: unknown, workflows: Workflow[]): Works
       projectId: projectId ?? personalProjectId,
       position: projectId ? position(saved.position) : null,
       priority: saved.priority === 1 || saved.priority === 2 ? saved.priority : 0,
+      draft: saved.draft === true ? true : undefined,
     }];
   }));
   const viewports: Record<string, WorkspaceViewport> = {};
@@ -199,7 +201,7 @@ export function placeUnpositionedFrames(layout: WorkspaceLayout, workflows: Work
     const occupied = occupiedByProject.get(projectId)!;
     const position = placeFrame(bounds, occupied, 1650, 52);
     occupied.push(moveRect(bounds, position));
-    placements[key] = { projectId, position, priority: placements[key]?.priority ?? 0 };
+    placements[key] = { ...placements[key], projectId, position, priority: placements[key]?.priority ?? 0 };
   }
 
   return { ...layout, placements };

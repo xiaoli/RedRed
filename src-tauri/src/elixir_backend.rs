@@ -16,7 +16,8 @@ use std::{
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
-const AGENT_PREVIEW: &str = "/v1/agent-preview";
+pub(crate) const AGENT_PREVIEW: &str = "/v1/agent-preview";
+pub(crate) const WORKFLOW_PLAN: &str = "/v1/workflow-plan";
 
 fn local_client() -> ClientBuilder {
     Client::builder()
@@ -28,7 +29,7 @@ fn local_client() -> ClientBuilder {
 static CLIENT: LazyLock<Result<Client, reqwest::Error>> =
     LazyLock::new(|| local_client().timeout(Duration::from_secs(35)).build());
 
-// A preview may perform several model and MCP requests. The backend sends
+// Planning and previews may wait on model requests. The backend sends
 // heartbeat chunks while it works, so only time out if the connection stalls.
 static PREVIEW_CLIENT: LazyLock<Result<Client, reqwest::Error>> =
     LazyLock::new(|| local_client().read_timeout(Duration::from_secs(10)).build());
@@ -81,6 +82,10 @@ impl Error {
                 "Check the Agent’s model and resource settings.",
                 "请检查 Agent 的模型和资源设置。",
             ),
+            Some("invalidWorkflowPlan") => (
+                "Check the model and goal for this workflow plan.",
+                "请检查工作流规划使用的模型和目标。",
+            ),
             Some("invalidWorkspace") => ("The workspace data is invalid.", "工作区数据无效。"),
             Some("invalidSchedules") => (
                 "Check the project schedule settings.",
@@ -105,7 +110,7 @@ impl Error {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-enum AgentPreviewResponse {
+enum PreviewResponse {
     Result(Value),
     Error(String),
 }
@@ -187,11 +192,16 @@ impl Service {
             .map_err(|error| error.message(locale))
     }
 
-    pub(crate) async fn preview(&self, payload: Value, locale: Locale) -> Result<Value, String> {
-        match self.request(Method::POST, AGENT_PREVIEW, Some(payload)).await {
-            Ok(AgentPreviewResponse::Result(result)) => Ok(result),
-            Ok(AgentPreviewResponse::Error(error)) => Err(error),
-            Err(Error::RequestFailed) => Err(locale
+    pub(crate) async fn preview(
+        &self,
+        path: &str,
+        payload: Value,
+        locale: Locale,
+    ) -> Result<Value, String> {
+        match self.request(Method::POST, path, Some(payload)).await {
+            Ok(PreviewResponse::Result(result)) => Ok(result),
+            Ok(PreviewResponse::Error(error)) => Err(error),
+            Err(Error::RequestFailed) if path == AGENT_PREVIEW => Err(locale
                 .text(
                     "The Agent test connection was interrupted. Check whether any tools ran before trying again.",
                     "Agent 试跑连接中断。再次试跑前，请确认相关工具是否已经执行。",
@@ -301,7 +311,7 @@ impl Endpoint {
         let client = CLIENT.as_ref().map_err(|_| Error::Unavailable)?;
         let origin = format!("http://127.0.0.1:{}", self.port);
         self.verify(client, &origin).await?;
-        let client = if path == AGENT_PREVIEW {
+        let client = if matches!(path, AGENT_PREVIEW | WORKFLOW_PLAN) {
             PREVIEW_CLIENT.as_ref().map_err(|_| Error::Unavailable)?
         } else {
             client
