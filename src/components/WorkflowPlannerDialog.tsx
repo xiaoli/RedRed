@@ -239,7 +239,7 @@ function WorkflowPlanPreview({ workflow }: { workflow: Workflow }) {
             </select>
           </label>
           <div className="min-h-0 space-y-2 overflow-y-auto break-words text-sm text-slate-700">
-            {selected?.type === 'agent' && (
+            {selected?.type === 'agent' && !('roleId' in selected.data) && (
               <>
                 <p className="font-semibold text-slate-900">{selected.data.role}</p>
                 <p className="whitespace-pre-wrap">{selected.data.systemPrompt}</p>

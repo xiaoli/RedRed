@@ -3,7 +3,7 @@ import { cancelWorkflow, getWorkflowRun, resumeWorkflow, startWorkflow } from '.
 import { LocalizedError, asError, errorText } from '../lib/i18n';
 import { createId } from '../lib/workflowFile';
 import type { WorkflowRunOptions } from '../lib/workflowLinks';
-import type { Workflow, WorkflowRun } from '../types';
+import type { AgentRole, Workflow, WorkflowRun } from '../types';
 
 export function useWorkflowRun() {
   const activeId = useRef<string | null>(null);
@@ -59,7 +59,7 @@ export function useWorkflowRun() {
     setBackgroundId(running ? snapshot.id : null);
   }
 
-  async function start(workflow: Workflow, inputs: Record<string, string>, options?: WorkflowRunOptions, projectId?: string) {
+  async function start(workflow: Workflow, inputs: Record<string, string>, options?: WorkflowRunOptions, projectId?: string, roles: readonly AgentRole[] = []) {
     if (activeId.current) return;
     const id = createId('run-elixir');
     activeId.current = id;
@@ -87,7 +87,7 @@ export function useWorkflowRun() {
     };
     setRun(initialRun);
     try {
-      watch(await startWorkflow(id, workflow, inputs, options, projectId));
+      watch(await startWorkflow(id, workflow, inputs, options, projectId, roles));
     } catch (problem) {
       activeId.current = null;
       setRun(null);

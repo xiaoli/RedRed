@@ -1,8 +1,8 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import type { Workflow } from '../types';
 import { LocalizedError, getLocale } from './i18n';
-import { normalizeWorkflow } from './workflowFile';
-import { emptyWorkspace, normalizeWorkspace, type WorkspaceLayout, type WorkspaceSelection } from './workspaceLayout';
+import { normalizeWorkflow, validateWorkflowRoles } from './workflowFile';
+import { emptyWorkspace, normalizeWorkspace, placementKey, type WorkspaceLayout, type WorkspaceSelection } from './workspaceLayout';
 
 export type WorkflowSelection = { kind: 'workflow' | 'example'; id: string };
 
@@ -32,15 +32,23 @@ export async function readWorkflowLibrary(): Promise<WorkflowLibrary> {
   if (new Set(workflows.map((workflow) => workflow.id)).size !== workflows.length) {
     throw new LocalizedError(({ file }) => file.duplicateWorkflows);
   }
-  return {
-    ...library,
-    workflows,
-    workspace: normalizeWorkspace(library.workspace, workflows),
-  };
+  const workspace = normalizeWorkspace(library.workspace, workflows);
+  const roles = new Map(workspace.projects.map((project) => [project.id, project.agentRoles]));
+  for (const workflow of workflows) {
+    const placement = workspace.placements[placementKey(workflow.id)];
+    validateWorkflowRoles(workflow, roles.get(placement.projectId) ?? []);
+  }
+  return { ...library, workflows, workspace };
 }
 
 export async function writeWorkflowLibrary(revision: number, contents: WorkflowLibraryContents): Promise<number> {
-  const library = { ...contents, workflows: contents.workflows.map(normalizeWorkflow) };
+  const workflows = contents.workflows.map(normalizeWorkflow);
+  const roles = new Map(contents.workspace.projects.map((project) => [project.id, project.agentRoles]));
+  for (const workflow of workflows) {
+    const placement = contents.workspace.placements[placementKey(workflow.id)];
+    validateWorkflowRoles(workflow, roles.get(placement?.projectId ?? '') ?? []);
+  }
+  const library = { ...contents, workflows };
   if (isTauri()) return invoke<number>('save_workflow_library', { revision, contents: library, locale: getLocale() });
   if (readFromBrowser().revision !== revision) {
     throw new LocalizedError(({ file }) => file.libraryConflict);

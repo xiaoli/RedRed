@@ -1,12 +1,13 @@
 import { create } from 'zustand';
 import type { XYPosition } from '@xyflow/react';
-import type { Workflow, WorkflowNode } from '../types';
+import type { AgentNode, AgentNodeData, AgentRole, AgentRoleReference, AgentSettings, Workflow, WorkflowNode } from '../types';
+import { referencedRoleIds } from '../lib/agentRoles';
 import { asError, getLocale, getMessages, type Locale } from '../lib/i18n';
 import { defaultExampleId, getWorkflowExamples } from '../lib/workflowExamples';
-import { createId, normalizeWorkflow } from '../lib/workflowFile';
+import { createId, normalizeWorkflow, validateWorkflowRoles, type WorkflowFile } from '../lib/workflowFile';
 import { readWorkflowLibrary, writeWorkflowLibrary } from '../lib/workflowLibrary';
 import type { WorkflowLibraryContents, WorkflowSelection } from '../lib/workflowLibrary';
-import { emptyWorkspace, examplesProjectId, personalProjectId, placeUnpositionedFrames, placementKey, type WorkspaceSelection, type WorkspaceViewport } from '../lib/workspaceLayout';
+import { emptyWorkspace, examplesProjectId, personalProjectId, placeUnpositionedFrames, placementKey, type WorkspaceLayout, type WorkspaceProject, type WorkspaceSelection, type WorkspaceViewport } from '../lib/workspaceLayout';
 import { validateLink, type LinkError, type WorkflowLink } from '../lib/workflowLinks';
 
 export type CanvasGraph = Pick<Workflow, 'nodes' | 'edges'>;
@@ -30,13 +31,16 @@ interface WorkflowStore extends WorkflowLibraryContents {
   createProject: (name: string) => void;
   renameProject: (id: string, name: string) => void;
   deleteProject: (id: string) => void;
+  saveAgentRole: (projectId: string, name: string, data: AgentSettings, previous?: AgentRole) => AgentRole | undefined;
+  saveAgentNode: (projectId: string, workflowId: string, nodeId: string, data: AgentNodeData, roleId?: string, newRoleName?: string) => void;
+  deleteAgentRole: (projectId: string, roleId: string) => void;
   setProjectQueue: (id: string, queue: 'arrival' | 'priority') => void;
   setProjectSchedule: (id: string, dailyAt: string | null) => void;
   setProjectScheduleInput: (id: string, inputId: string, value: string) => void;
   createWorkflow: (name: string, projectId: string) => void;
   saveWorkflowDraft: (workflow: Workflow, projectId: string) => void;
   activateWorkflow: (id: string) => void;
-  importWorkflow: (workflow: Workflow) => void;
+  importWorkflow: (file: WorkflowFile) => void;
   copyWorkflow: (selection: WorkflowSelection) => void;
   updateWorkflow: (id: string, name: string, projectId: string) => void;
   deleteWorkflow: (id: string) => void;
@@ -77,9 +81,9 @@ function fallbackSelection(workflows: Workflow[]): WorkflowSelection {
   return first ? { kind: 'workflow', id: first.id } : exampleSelection;
 }
 
-function uniqueName(name: string, workflows: Workflow[], locale: Locale) {
+function uniqueName(name: string, entries: readonly { name: string }[], locale = getLocale()) {
   const { numberedName } = getMessages(locale).workflows;
-  const names = new Set(workflows.map((workflow) => workflow.metadata.name));
+  const names = new Set(entries.map((entry) => entry.name));
   let candidate = name;
   let number = 2;
   while (names.has(candidate)) {
@@ -94,6 +98,71 @@ function updateTimestamp(workflow: Workflow): Workflow {
 
 function sameNodeData(left: WorkflowNode['data'], right: WorkflowNode['data']) {
   return JSON.stringify(left) === JSON.stringify(right);
+}
+
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) return '[' + value.map(stableJson).join(',') + ']';
+  if (value && typeof value === 'object') {
+    return '{' + Object.entries(value)
+      .filter(([, item]) => item !== undefined)
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([key, item]) => JSON.stringify(key) + ':' + stableJson(item))
+      .join(',') + '}';
+  }
+  return JSON.stringify(value) ?? 'undefined';
+}
+
+function sameSettings(left: AgentSettings, right: AgentSettings) {
+  return stableJson(left) === stableJson(right);
+}
+
+function newAgentRole(name: string, data: AgentSettings, roles: readonly AgentRole[]): AgentRole {
+  return { id: createId('agent-role'), name: uniqueName(name, roles), data };
+}
+
+function withAgentRoles(workspace: WorkspaceLayout, project: WorkspaceProject, agentRoles: AgentRole[]) {
+  const projects = workspace.projects.map((item) => item === project ? { ...project, agentRoles } : item);
+  return { ...workspace, projects };
+}
+
+function mapRoleReferences<Graph extends CanvasGraph>(
+  graph: Graph,
+  replace: (reference: AgentRoleReference) => AgentNode['data'],
+): Graph {
+  const nodes = graph.nodes.map((node) => {
+    if (node.type !== 'agent' || !('roleId' in node.data)) return node;
+    const data = replace(node.data);
+    return data === node.data ? node : { ...node, data };
+  });
+  return nodes.every((node, index) => node === graph.nodes[index]) ? graph : { ...graph, nodes };
+}
+
+function mapCanvasHistory(history: CanvasHistory, update: (graph: CanvasGraph) => CanvasGraph): CanvasHistory {
+  return { ...history, past: history.past.map(update), future: history.future.map(update) };
+}
+
+function copyRoles(destination: WorkspaceProject, sourceRoles: readonly AgentRole[], graphs: readonly CanvasGraph[]) {
+  const used = new Set(graphs.flatMap(({ nodes }) => [...referencedRoleIds(nodes)]));
+  const remappedRoleIds = new Map<string, string>();
+  const agentRoles = [...destination.agentRoles];
+  for (const role of sourceRoles) {
+    if (!used.has(role.id)) continue;
+    const existing = agentRoles.find(({ id }) => id === role.id);
+    const data = { ...role.data, knowledgeIds: undefined };
+    if (existing && sameSettings({ ...existing.data, knowledgeIds: undefined }, data)) continue;
+    const id = existing ? createId('agent-role') : role.id;
+    agentRoles.push({ id, name: uniqueName(role.name, agentRoles), data });
+    if (existing) remappedRoleIds.set(role.id, id);
+  }
+  const project = agentRoles.length === destination.agentRoles.length ? destination : { ...destination, agentRoles };
+  function remap<Graph extends CanvasGraph>(graph: Graph): Graph {
+    if (!remappedRoleIds.size) return graph;
+    return mapRoleReferences(graph, (reference) => {
+      const roleId = remappedRoleIds.get(reference.roleId);
+      return roleId ? { ...reference, roleId } : reference;
+    });
+  }
+  return { project, remap };
 }
 
 function samePosition(left: XYPosition | null, right: XYPosition) {
@@ -137,19 +206,25 @@ export const useWorkflowStore = create<WorkflowStore>()((set, get) => {
     void retrySave();
   }
 
-  function addWorkflow(workflow: Workflow, projectId: string, draft?: true) {
+  function addWorkflow(workflow: Workflow, projectId: string, draft?: true, importedRoles?: readonly AgentRole[]) {
     const { workflows, loading, loadError, workspace } = get();
     if (loading || loadError) return;
-    const nextWorkflows = [workflow, ...workflows];
-    const destination = workspace.projects.some(({ id }) => id === projectId) ? projectId : personalProjectId;
+    const destination = workspace.projects.find(({ id }) => id === projectId)
+      ?? workspace.projects.find(({ id }) => id === personalProjectId)!;
+    validateWorkflowRoles(workflow, importedRoles ?? destination.agentRoles);
+    const copied = importedRoles?.length ? copyRoles(destination, importedRoles, [workflow]) : undefined;
+    const nextWorkflows = [copied ? copied.remap(workflow) : workflow, ...workflows];
+    const projects = copied && copied.project !== destination
+      ? workspace.projects.map((project) => project === destination ? copied.project : project)
+      : workspace.projects;
     const placements = {
       ...workspace.placements,
-      [placementKey(workflow.id)]: { projectId: destination, position: null, priority: 0, draft },
+      [placementKey(workflow.id)]: { projectId: destination.id, position: null, priority: 0, draft },
     };
     commit({
       workflows: nextWorkflows,
       selection: { kind: 'workflow', id: workflow.id },
-      workspace: placeUnpositionedFrames({ ...workspace, placements }, nextWorkflows),
+      workspace: placeUnpositionedFrames({ ...workspace, projects, placements }, nextWorkflows),
     });
   }
 
@@ -158,12 +233,13 @@ export const useWorkflowStore = create<WorkflowStore>()((set, get) => {
     if (!state.loading && !state.loadError) return state.workflows.find((workflow) => workflow.id === id);
   }
 
-  function commitCanvas(workflow: Workflow, graph: CanvasGraph, history: CanvasHistory) {
+  function commitCanvas(workflow: Workflow, graph: CanvasGraph, history: CanvasHistory, workspace?: WorkspaceLayout) {
     const { workflows, canvasHistories } = get();
     const updated = updateTimestamp({ ...workflow, ...graph });
     commit({
       workflows: workflows.map((item) => item.id === workflow.id ? updated : item),
       canvasHistories: new Map(canvasHistories).set(workflow.id, history),
+      ...(workspace && { workspace }),
     });
   }
 
@@ -211,7 +287,7 @@ export const useWorkflowStore = create<WorkflowStore>()((set, get) => {
       const { loading, loadError, workspace, workflows } = get();
       if (!trimmed || loading || loadError) return;
       const id = createId('project');
-      const projects = [...workspace.projects, { id, name: trimmed, queue: 'arrival' as const, dailyAt: null, scheduleInputs: {} }];
+      const projects = [...workspace.projects, { id, name: trimmed, queue: 'arrival' as const, dailyAt: null, scheduleInputs: {}, agentRoles: [] }];
       commit({ workspace: placeUnpositionedFrames({ ...workspace, projects }, workflows), selection: { kind: 'project', id } });
     },
 
@@ -232,6 +308,81 @@ export const useWorkflowStore = create<WorkflowStore>()((set, get) => {
         workspace: { ...workspace, projects: workspace.projects.filter((project) => project.id !== id) },
         selection: selection?.kind === 'project' && selection.id === id ? { kind: 'project', id: personalProjectId } : selection,
       });
+    },
+
+    saveAgentRole: (projectId, name, data, previous) => {
+      const { workspace, loading, loadError } = get();
+      const project = workspace.projects.find(({ id }) => id === projectId);
+      const trimmed = name.trim();
+      if (loading || loadError || !project || !trimmed) return;
+      const roles = project.agentRoles;
+      if (!previous) {
+        const role = newAgentRole(trimmed, data, roles);
+        commit({ workspace: withAgentRoles(workspace, project, [...roles, role]) });
+        return role;
+      }
+      if (!roles.includes(previous)) return;
+      const roleName = uniqueName(trimmed, roles.filter((role) => role !== previous));
+      if (previous.name === roleName && sameSettings(previous.data, data)) return previous;
+      const updated = { ...previous, name: roleName, data };
+      const agentRoles = roles.map((role) => role === previous ? updated : role);
+      commit({ workspace: withAgentRoles(workspace, project, agentRoles) });
+      return updated;
+    },
+
+    saveAgentNode: (projectId, workflowId, nodeId, data, roleId, newRoleName) => {
+      const { workflows, workspace, canvasHistories, loading, loadError } = get();
+      const project = workspace.projects.find(({ id }) => id === projectId);
+      const workflow = workflows.find(({ id }) => id === workflowId);
+      const placement = workspace.placements[placementKey(workflowId)];
+      const node = workflow?.nodes.find((item) => item.id === nodeId);
+      if (loading || loadError || !project || !workflow || placement?.projectId !== projectId || node?.type !== 'agent') return;
+
+      const { label, ...settings } = data;
+      const name = newRoleName?.trim();
+      let agentRoles = project.agentRoles;
+      if (name) {
+        const role = newAgentRole(name, settings, agentRoles);
+        agentRoles = [...agentRoles, role];
+        roleId = role.id;
+      } else if (roleId !== undefined) {
+        const role = agentRoles.find(({ id }) => id === roleId);
+        if (!role) return;
+        if (!sameSettings(role.data, settings)) {
+          agentRoles = agentRoles.map((item) => item === role ? { ...role, data: settings } : item);
+        }
+      }
+
+      const nextWorkspace = agentRoles === project.agentRoles ? undefined : withAgentRoles(workspace, project, agentRoles);
+      const savedData = roleId !== undefined ? { label, roleId } : data;
+      if (sameNodeData(node.data, savedData)) {
+        if (nextWorkspace) commit({ workspace: nextWorkspace });
+        return;
+      }
+      const current = { nodes: workflow.nodes, edges: workflow.edges };
+      const nodes = current.nodes.map((item) => item === node ? { ...node, data: savedData } : item);
+      const past = canvasHistories.get(workflowId)?.past ?? [];
+      commitCanvas(workflow, { ...current, nodes }, { past: [...past, current].slice(-historyLimit), future: [] }, nextWorkspace);
+    },
+
+    deleteAgentRole: (projectId, roleId) => {
+      const { workflows, workspace, canvasHistories, loading, loadError } = get();
+      const project = workspace.projects.find(({ id }) => id === projectId);
+      const role = project?.agentRoles.find(({ id }) => id === roleId);
+      if (loading || loadError || !project || !role) return;
+      const nextWorkspace = withAgentRoles(workspace, project, project.agentRoles.filter((item) => item !== role));
+      const histories = new Map(canvasHistories);
+      const detach = <Graph extends CanvasGraph>(graph: Graph) => mapRoleReferences(graph, (reference) =>
+        reference.roleId === roleId ? { ...role.data, label: reference.label } : reference);
+      const updatedWorkflows = workflows.map((workflow) => {
+        if (workspace.placements[placementKey(workflow.id)]?.projectId !== projectId) return workflow;
+        // Canvas undo and redo can restore nodes that used the removed role.
+        const history = histories.get(workflow.id);
+        if (history) histories.set(workflow.id, mapCanvasHistory(history, detach));
+        const detached = detach(workflow);
+        return detached === workflow ? workflow : updateTimestamp(detached);
+      });
+      commit({ workflows: updatedWorkflows, workspace: nextWorkspace, canvasHistories: histories });
     },
 
     setProjectQueue: (id, queue) => {
@@ -275,7 +426,7 @@ export const useWorkflowStore = create<WorkflowStore>()((set, get) => {
       const { workflows, workspace } = get();
       if (workflows.some(({ id }) => id === workflow.id) ||
           !workspace.projects.some((project) => project.id === projectId)) return;
-      const name = uniqueName(workflow.metadata.name, workflows, getLocale());
+      const name = uniqueName(workflow.metadata.name, workflows.map(({ metadata }) => metadata));
       addWorkflow({ ...workflow, metadata: { ...workflow.metadata, name } }, projectId, true);
     },
 
@@ -288,7 +439,7 @@ export const useWorkflowStore = create<WorkflowStore>()((set, get) => {
       commit({ workspace: { ...workspace, placements } });
     },
 
-    importWorkflow: (workflow) => {
+    importWorkflow: ({ workflow, agentRoles }) => {
       const state = get();
       const { workflows } = state;
       const locale = getLocale();
@@ -296,8 +447,8 @@ export const useWorkflowStore = create<WorkflowStore>()((set, get) => {
       addWorkflow(updateTimestamp({
         ...workflow,
         id: idTaken ? createId('workflow') : workflow.id,
-        metadata: { ...workflow.metadata, name: uniqueName(workflow.metadata.name, workflows, locale) },
-      }), targetProject(state));
+        metadata: { ...workflow.metadata, name: uniqueName(workflow.metadata.name, workflows.map(({ metadata }) => metadata), locale) },
+      }), targetProject(state), undefined, agentRoles);
     },
 
     copyWorkflow: (selection) => {
@@ -312,29 +463,37 @@ export const useWorkflowStore = create<WorkflowStore>()((set, get) => {
       addWorkflow({
         ...copy,
         id: createId('workflow'),
-        metadata: { ...copy.metadata, name: uniqueName(name, workflows, locale), createdAt: now, updatedAt: now },
+        metadata: { ...copy.metadata, name: uniqueName(name, workflows.map(({ metadata }) => metadata), locale), createdAt: now, updatedAt: now },
       }, targetProject(state, selection), state.workspace.placements[placementKey(workflow.id)]?.draft);
     },
 
     updateWorkflow: (id, name, projectId) => {
       const trimmed = name.trim();
-      const { workflows, workspace } = get();
+      const { workflows, workspace, canvasHistories, loading, loadError } = get();
       const workflow = workflows.find((item) => item.id === id);
-      if (!trimmed || !workflow || !workspace.projects.some((project) => project.id === projectId)) return;
+      const destination = workspace.projects.find((project) => project.id === projectId);
       const key = placementKey(id);
-      const moved = workspace.placements[key].projectId !== projectId;
+      const placement = workspace.placements[key];
+      if (loading || loadError || !trimmed || !workflow || !destination || !placement) return;
+      const moved = placement.projectId !== projectId;
       if (!moved && workflow.metadata.name === trimmed) return;
       const updated = updateTimestamp({ ...workflow, metadata: { ...workflow.metadata, name: trimmed } });
-      const nextWorkflows = workflows.map((item) => item === workflow ? updated : item);
-      const placements = moved
-        ? { ...workspace.placements, [key]: { ...workspace.placements[key], projectId, position: null } }
-        : workspace.placements;
-      const links = moved
-        ? workspace.links.filter(({ from, to }) => from.workflowId !== id && to.workflowId !== id)
-        : workspace.links;
+      if (!moved) {
+        commit({ workflows: workflows.map((item) => item === workflow ? updated : item) });
+        return;
+      }
+      const source = workspace.projects.find(({ id }) => id === placement.projectId)!;
+      const history = canvasHistories.get(id);
+      const graphs = history ? [updated, ...history.past, ...history.future] : [updated];
+      const copied = copyRoles(destination, source.agentRoles, graphs);
+      const nextWorkflows = workflows.map((item) => item === workflow ? copied.remap(updated) : item);
+      const placements = { ...workspace.placements, [key]: { ...placement, projectId, position: null } };
+      const links = workspace.links.filter(({ from, to }) => from.workflowId !== id && to.workflowId !== id);
+      const projects = workspace.projects.map((item) => item === destination ? copied.project : item);
       commit({
         workflows: nextWorkflows,
-        workspace: moved ? placeUnpositionedFrames({ ...workspace, placements, links }, nextWorkflows) : workspace,
+        workspace: placeUnpositionedFrames({ ...workspace, projects, placements, links }, nextWorkflows),
+        canvasHistories: history ? new Map(canvasHistories).set(id, mapCanvasHistory(history, copied.remap)) : canvasHistories,
       });
     },
 

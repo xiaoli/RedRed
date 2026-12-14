@@ -1,7 +1,8 @@
 import type { Rect, Viewport, XYPosition } from '@xyflow/react';
 import type { WorkflowSelection } from './workflowLibrary';
-import type { Workflow } from '../types';
+import type { AgentRole, Workflow } from '../types';
 import type { WorkflowLink, WorkflowPort } from './workflowLinks';
+import { readAgentRoles } from './workflowFile';
 
 export const personalProjectId = 'personal';
 export const examplesProjectId = 'examples';
@@ -14,6 +15,7 @@ export interface WorkspaceProject {
   queue: 'arrival' | 'priority';
   dailyAt: string | null;
   scheduleInputs: Record<string, string>;
+  agentRoles: AgentRole[];
 }
 
 export interface WorkflowPlacement {
@@ -35,7 +37,7 @@ export type WorkspaceViewport = Viewport & { detailFrame?: string };
 export type WorkspaceSelection = { kind: 'project'; id: string } | WorkflowSelection;
 
 export const emptyWorkspace: WorkspaceLayout = {
-  projects: [{ id: personalProjectId, name: null, queue: 'arrival', dailyAt: null, scheduleInputs: {} }],
+  projects: [{ id: personalProjectId, name: null, queue: 'arrival', dailyAt: null, scheduleInputs: {}, agentRoles: [] }],
   placements: {},
   viewports: {},
   links: [],
@@ -96,6 +98,7 @@ export function normalizeWorkspace(value: unknown, workflows: Workflow[]): Works
         queue: project.queue === 'priority' ? 'priority' : 'arrival',
         dailyAt,
         scheduleInputs,
+        agentRoles: readAgentRoles(project.agentRoles, true),
       });
     }
   }

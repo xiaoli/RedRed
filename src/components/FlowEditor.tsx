@@ -79,6 +79,7 @@ export function FlowEditor({ locked, historyBlocked, projectId, selection, selec
   const { canvas } = messages;
   const workflows = useWorkflowStore((state) => state.workflows);
   const placements = useWorkflowStore((state) => state.workspace.placements);
+  const projects = useWorkflowStore((state) => state.workspace.projects);
   const links = useWorkflowStore((state) => state.workspace.links);
   const addLink = useWorkflowStore((state) => state.addLink);
   const editCanvas = useWorkflowStore((state) => state.editCanvas);
@@ -107,8 +108,8 @@ export function FlowEditor({ locked, historyBlocked, projectId, selection, selec
 
   const examples = getWorkflowExamples(locale);
   const graph = useMemo(
-    () => buildProjectCanvas({ placements, links }, projectId, workflows, examples, measurements, messages),
-    [placements, links, projectId, workflows, examples, measurements, messages],
+    () => buildProjectCanvas({ placements, links, projects }, projectId, workflows, examples, measurements, messages),
+    [placements, links, projects, projectId, workflows, examples, measurements, messages],
   );
   const activeFrame = selection && selection.kind !== 'project' ? frameId(selection) : null;
   const activeNode = selection && selection.kind !== 'project' && selectedNodeId ? canvasNodeId(selection, selectedNodeId) : null;

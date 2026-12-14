@@ -1,6 +1,7 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { useSystemStore } from '../stores/useSystemStore';
-import type { AgentNodeData, AgentResult, ModelInfo, PluginSummary, Workflow, WorkflowRun, WorkflowRunHistory } from '../types';
+import type { AgentNodeData, AgentResult, AgentRole, ModelInfo, PluginSummary, Workflow, WorkflowRun, WorkflowRunHistory } from '../types';
+import { resolveAgent } from './agentRoles';
 import { LocalizedError, getLocale, getMessages } from './i18n';
 import { createId, normalizeWorkflow, parseWorkflow, serializeWorkflow } from './workflowFile';
 import type { WorkflowRunOptions } from './workflowLinks';
@@ -37,9 +38,10 @@ export function createWorkflowRunRequest(
   inputs: Record<string, string>,
   options?: WorkflowRunOptions,
   allowUnavailableModel = false,
+  roles: readonly AgentRole[] = [],
 ) {
   const nodes = workflow.nodes.map((node) => node.type === 'agent'
-    ? { id: node.id, type: node.type, data: { label: node.data.label, ...agentConfig(node.data, allowUnavailableModel) } }
+    ? { id: node.id, type: node.type, data: { label: node.data.label, ...agentConfig(resolveAgent(node.data, roles), allowUnavailableModel) } }
     : node);
   return { nodes, edges: workflow.edges, inputs, ...options };
 }
@@ -132,10 +134,11 @@ export function startWorkflow(
   inputs: Record<string, string>,
   options?: WorkflowRunOptions,
   projectId?: string,
+  roles: readonly AgentRole[] = [],
 ) {
   const body = {
     run: { id: runId, workflowId: workflow.id, workflowName: workflow.metadata.name },
-    request: { ...createWorkflowRunRequest(workflow, inputs, options), projectId },
+    request: { ...createWorkflowRunRequest(workflow, inputs, options, false, roles), projectId },
     locale: getLocale(),
   };
   if (new TextEncoder().encode(JSON.stringify(body)).byteLength > 2 * 1024 * 1024) {
@@ -189,10 +192,10 @@ export async function importWorkflow() {
   return text === null ? null : parseWorkflow(text);
 }
 
-export function exportWorkflow(workflow: Workflow) {
+export function exportWorkflow(workflow: Workflow, roles: readonly AgentRole[] = []) {
   const locale = getLocale();
   return invoke<boolean>('export_workflow', {
-    workflowJson: serializeWorkflow(workflow),
+    workflowJson: serializeWorkflow(workflow, roles),
     locale,
     title: getMessages(locale).workspace.exportTitle,
   });

@@ -1,17 +1,19 @@
 import { useState } from 'react';
 import { Download, FolderOpen, Play, Square, X } from 'lucide-react';
 import { exportTextFile, importWorkflowInputFile } from '../lib/api';
+import { resolveAgent } from '../lib/agentRoles';
 import { LocalizedError, asError, errorText, useListFormatter, useMessages } from '../lib/i18n';
 import { meetingExampleId } from '../lib/workflowExamples';
 import { workflowEntryNodes, type WorkflowRunOptions } from '../lib/workflowLinks';
 import type { useWorkflowRun } from '../hooks/useWorkflowRun';
 import { useSystemStore } from '../stores/useSystemStore';
 import { availableModelOptions } from '../utils/modelConfig';
-import type { Workflow, WorkflowRun } from '../types';
+import type { AgentRole, Workflow, WorkflowRun } from '../types';
 import { WorkflowRunResults, type ResumeRun } from './WorkflowRunResults';
 
 interface WorkflowRunPanelProps {
   workflow: Workflow;
+  agentRoles: readonly AgentRole[];
   execution: ReturnType<typeof useWorkflowRun>;
   run: WorkflowRun | null;
   onResume: ResumeRun;
@@ -32,7 +34,7 @@ interface WorkflowRunPanelProps {
   };
 }
 
-export function WorkflowRunPanel({ workflow, execution, run, onResume, onClose, visible, fileBusy, onFileBusyChange, projectRun, projectId, projectWorkflowNames, example }: WorkflowRunPanelProps) {
+export function WorkflowRunPanel({ workflow, agentRoles, execution, run, onResume, onClose, visible, fileBusy, onFileBusyChange, projectRun, projectId, projectWorkflowNames, example }: WorkflowRunPanelProps) {
   const messages = useMessages();
   const { run: text, common, files } = messages;
   const list = useListFormatter();
@@ -53,7 +55,9 @@ export function WorkflowRunPanel({ workflow, execution, run, onResume, onClose, 
     ? run.nodes.find((node) => node.nodeType === 'output' && node.status === 'completed')?.result?.output
     : undefined;
   const models = example ? availableModelOptions(providers) : [];
-  const defaultModelIds = [...new Set(workflow.nodes.flatMap((node) => node.type === 'agent' ? [node.data.modelId] : []))];
+  const defaultModelIds = example ? [...new Set(workflow.nodes.flatMap((node) => node.type === 'agent'
+    ? [resolveAgent(node.data, agentRoles).modelId]
+    : []))] : [];
   const defaultModelReady = defaultModelIds.every((id) => models.some((model) => model.id === id));
   const defaultModelId = defaultModelReady && defaultModelIds.length === 1 ? defaultModelIds[0] : '';
   const modelOverride = models.find((model) => model.id === example?.modelId)?.id;
@@ -101,13 +105,16 @@ export function WorkflowRunPanel({ workflow, execution, run, onResume, onClose, 
   function runWorkflow() {
     setMinutesSaved(false);
     setMinutesError(null);
-    if (!modelOverride) return start(workflow, inputs, projectRun, projectId);
+    if (!modelOverride) return start(workflow, inputs, projectRun, projectId, agentRoles);
     return start({
       ...workflow,
-      nodes: workflow.nodes.map((node) => node.type === 'agent' && node.data.modelId !== modelOverride
-        ? { ...node, data: { ...node.data, modelId: modelOverride, reasoningParams: undefined, temperature: undefined } }
-        : node),
-    }, inputs, projectRun, projectId);
+      nodes: workflow.nodes.map((node) => {
+        if (node.type !== 'agent') return node;
+        const data = resolveAgent(node.data, agentRoles);
+        return data.modelId === modelOverride ? node
+          : { ...node, data: { ...data, modelId: modelOverride, reasoningParams: undefined, temperature: undefined } };
+      }),
+    }, inputs, projectRun, projectId, agentRoles);
   }
 
   return (

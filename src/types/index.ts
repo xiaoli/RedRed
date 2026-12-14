@@ -36,7 +36,7 @@ export interface AgentNode {
   id: string;
   type: 'agent';
   position: { x: number; y: number };
-  data: AgentNodeData;
+  data: AgentNodeData | AgentRoleReference;
 }
 
 // OpenAI o1/o3 推理参数
@@ -69,8 +69,7 @@ export type ReasoningParams =
   | ClaudeEffortParams
   | GeminiThinkingParams;
 
-export type AgentNodeData = {
-  label: string;
+export type AgentSettings = {
   role: string;
   modelId: string; // 格式: "providerId/modelId"
   systemPrompt: string;
@@ -85,6 +84,16 @@ export type AgentNodeData = {
   knowledgeIds?: string[];
   outputSchema?: Record<string, unknown>;
 };
+
+export type AgentNodeData = AgentSettings & { label: string };
+
+export type AgentRoleReference = { label: string; roleId: string };
+
+export interface AgentRole {
+  id: string;
+  name: string;
+  data: AgentSettings;
+}
 
 // 其他节点类型
 export interface InputNode {

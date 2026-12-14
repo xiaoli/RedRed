@@ -1,7 +1,13 @@
-import type { ReasoningParams, Workflow, WorkflowEdge, WorkflowNode } from '../types';
+import type { AgentRole, AgentSettings, ReasoningParams, Workflow, WorkflowEdge, WorkflowNode } from '../types';
+import { referencedRoleIds } from './agentRoles';
 import { LocalizedError, type Messages } from './i18n';
 
 type FieldLabel = (messages: Messages['file']) => string;
+
+export interface WorkflowFile {
+  workflow: Workflow;
+  agentRoles: AgentRole[];
+}
 
 export const maxWorkflowReviewRounds = 10;
 
@@ -43,6 +49,27 @@ function reasoningParams(value: unknown): ReasoningParams | undefined {
   throw new LocalizedError(({ file }) => file.badReasoning);
 }
 
+function readAgentSettings(data: Record<string, unknown>, label: string, includeProjectKnowledge: boolean): AgentSettings {
+  const pluginIds = data.pluginIds ?? [];
+  if (!Array.isArray(pluginIds) || pluginIds.some((entry) => typeof entry !== 'string' || !entry.trim())) {
+    throw new LocalizedError(({ file }) => file.badPlugins(label));
+  }
+  return {
+    modelId: text(data.modelId),
+    role: text(data.role),
+    systemPrompt: text(data.systemPrompt),
+    reasoningParams: reasoningParams(data.reasoningParams),
+    temperature: number(data.temperature),
+    pluginIds,
+    knowledgeIds: includeProjectKnowledge && Array.isArray(data.knowledgeIds)
+      ? [...new Set(data.knowledgeIds.filter((entry): entry is string => typeof entry === 'string' && !!entry.trim()))]
+      : undefined,
+    outputSchema: data.outputSchema == null
+      ? undefined
+      : object(data.outputSchema, (file) => file.nodeSchema(label)),
+  };
+}
+
 function readNode(value: unknown, includeProjectKnowledge: boolean): WorkflowNode {
   const node = object(value, (file) => file.node);
   const id = nonempty(node.id, (file) => file.nodeId);
@@ -56,28 +83,10 @@ function readNode(value: unknown, includeProjectKnowledge: boolean): WorkflowNod
   const label = text(data.label, id);
   switch (type) {
     case 'agent': {
-      const pluginIds = data.pluginIds ?? [];
-      if (!Array.isArray(pluginIds) || pluginIds.some((entry) => typeof entry !== 'string' || !entry.trim())) {
-        throw new LocalizedError(({ file }) => file.badPlugins(label));
-      }
-      return {
-        id, type, position,
-        data: {
-          label,
-          modelId: text(data.modelId),
-          role: text(data.role),
-          systemPrompt: text(data.systemPrompt),
-          reasoningParams: reasoningParams(data.reasoningParams),
-          temperature: number(data.temperature),
-          pluginIds,
-          knowledgeIds: includeProjectKnowledge && Array.isArray(data.knowledgeIds)
-            ? [...new Set(data.knowledgeIds.filter((entry): entry is string => typeof entry === 'string' && !!entry.trim()))]
-            : undefined,
-          outputSchema: data.outputSchema == null
-            ? undefined
-            : object(data.outputSchema, (file) => file.nodeSchema(label)),
-        },
-      };
+      const settings = data.roleId == null
+        ? { label, ...readAgentSettings(data, label, includeProjectKnowledge) }
+        : { label, roleId: nonempty(data.roleId, (file) => file.agentRoleId) };
+      return { id, type, position, data: settings };
     }
     case 'input':
       return { id, type, position, data: { label, defaultValue: text(data.defaultValue) } };
@@ -154,19 +163,50 @@ export function normalizeWorkflow(value: unknown): Workflow {
   return readWorkflow(value, true);
 }
 
-export function parseWorkflow(contents: string): Workflow {
+export function readAgentRoles(value: unknown, includeProjectKnowledge: boolean): AgentRole[] {
+  if (value == null) return [];
+  if (!Array.isArray(value)) throw new LocalizedError(({ file }) => file.invalidAgentRoles);
+  const ids = new Set<string>();
+  return value.map((entry) => {
+    const role = object(entry, (file) => file.agentRole);
+    const id = nonempty(role.id, (file) => file.agentRoleId);
+    if (ids.has(id)) throw new LocalizedError(({ file }) => file.duplicateAgentRoles);
+    ids.add(id);
+    const name = nonempty(role.name, (file) => file.agentRoleName);
+    return {
+      id, name,
+      data: readAgentSettings(object(role.data, (file) => file.nodeData), name, includeProjectKnowledge),
+    };
+  });
+}
+
+export function validateWorkflowRoles(workflow: Workflow, roles: readonly AgentRole[]) {
+  const ids = new Set(roles.map(({ id }) => id));
+  for (const id of referencedRoleIds(workflow.nodes)) {
+    if (!ids.has(id)) throw new LocalizedError(({ file }) => file.missingAgentRole(id));
+  }
+}
+
+export function parseWorkflow(contents: string): WorkflowFile {
   let value: unknown;
   try {
     value = JSON.parse(contents);
   } catch {
     throw new LocalizedError(({ file }) => file.invalidJson);
   }
-  return readWorkflow(value, false);
+  const workflow = readWorkflow(value, false);
+  const agentRoles = readAgentRoles(object(value, (file) => file.workflow).agentRoles, false);
+  validateWorkflowRoles(workflow, agentRoles);
+  return { workflow, agentRoles };
 }
 
-export function serializeWorkflow(workflow: Workflow): string {
-  return JSON.stringify(readWorkflow({
+export function serializeWorkflow(workflow: Workflow, roles: readonly AgentRole[] = []): string {
+  validateWorkflowRoles(workflow, roles);
+  const used = referencedRoleIds(workflow.nodes);
+  const agentRoles = readAgentRoles(roles.filter(({ id }) => used.has(id)), false);
+  const contents = readWorkflow({
     ...workflow,
     metadata: { ...workflow.metadata, updatedAt: new Date().toISOString() },
-  }, false), null, 2) + '\n';
+  }, false);
+  return JSON.stringify({ ...contents, agentRoles: agentRoles.length ? agentRoles : undefined }, null, 2) + '\n';
 }

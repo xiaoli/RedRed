@@ -4,6 +4,7 @@ import type { WorkflowSelection } from './workflowLibrary';
 import { isReviewFeedback } from './workflowLinks';
 import { canvasNodeId, examplesProjectId, frameId, moveRect, placeFrame, placementKey, workflowBounds, type WorkspaceLayout } from './workspaceLayout';
 import type { Workflow, WorkflowNode } from '../types';
+import { resolveAgent } from './agentRoles';
 
 type Size = { width: number; height: number };
 
@@ -25,7 +26,7 @@ function subtract(point: XYPosition, offset: XYPosition): XYPosition {
 }
 
 export function buildProjectCanvas(
-  layout: Pick<WorkspaceLayout, 'placements' | 'links'>,
+  layout: Pick<WorkspaceLayout, 'placements' | 'links' | 'projects'>,
   projectId: string | null,
   workflows: Workflow[],
   examples: Workflow[],
@@ -39,6 +40,7 @@ export function buildProjectCanvas(
   if (!projectId) return { nodes, edges, items };
 
   const example = projectId === examplesProjectId;
+  const roles = example ? [] : layout.projects.find(({ id }) => id === projectId)?.agentRoles ?? [];
   const visibleWorkflows = example
     ? examples
     : workflows.filter(({ id }) => layout.placements[placementKey(id)]?.projectId === projectId);
@@ -74,8 +76,18 @@ export function buildProjectCanvas(
 
     for (const node of workflow.nodes) {
       const id = canvasNodeId(target, node.id);
+      const roleId = node.type === 'agent' && 'roleId' in node.data ? node.data.roleId : undefined;
+      const projectRoleName = roleId
+        ? roles.find(({ id }) => id === roleId)?.name
+        : undefined;
+      const nodeData = node.type === 'agent'
+        ? {
+          ...resolveAgent(node.data, roles),
+          projectRoleName,
+        }
+        : node.data;
       nodes.push({
-        ...node, id, parentId: workflowId, position: subtract(node.position, local), measured: measurements.get(id),
+        ...node, data: nodeData, id, parentId: workflowId, position: subtract(node.position, local), measured: measurements.get(id),
         deletable: !example, connectable: !example, zIndex: 3,
         ariaLabel: labels.get(node.id),
       });

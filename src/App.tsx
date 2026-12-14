@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { BookOpen, Copy, Download, FolderOpen, History, PackagePlus, PanelLeft, Play, Plus, Settings, Sparkles, TestTube2, X } from 'lucide-react';
+import { BookOpen, ContactRound, Copy, Download, FolderOpen, History, PackagePlus, PanelLeft, Play, Plus, Settings, Sparkles, TestTube2, X } from 'lucide-react';
 import { ReactFlowProvider } from '@xyflow/react';
 import { AgentTester } from './components/AgentTester';
 import { FlowEditor } from './components/FlowEditor';
 import { LanguageSelect } from './components/LanguageSelect';
 import { NodePropertiesPanel } from './components/NodePropertiesPanel';
 import { ProjectKnowledgeDialog } from './components/ProjectKnowledgeDialog';
+import { ProjectRolesDialog } from './components/ProjectRolesDialog';
 import { ProjectSettings } from './components/ProjectSettings';
 import { Settings as SettingsPanel } from './components/Settings';
 import { WorkflowDialog } from './components/WorkflowDialog';
@@ -16,6 +17,7 @@ import { WorkspaceSidebar } from './components/WorkspaceSidebar';
 import { useKnowledgeDocuments } from './hooks/useKnowledgeDocuments';
 import { useWorkflowRun } from './hooks/useWorkflowRun';
 import { createWorkflowRunRequest, exportWorkflow, importWorkflow, installCodeReviewExamplePlugin, listPlugins, syncProjectSchedules } from './lib/api';
+import { emptyAgentSettings, resolveAgent } from './lib/agentRoles';
 import { LocalizedError, asError, errorText, useLocaleStore, useMessages, type Message } from './lib/i18n';
 import { codeReviewExampleId, getWorkflowExamples, meetingExampleId } from './lib/workflowExamples';
 import { createId, maxWorkflowReviewRounds } from './lib/workflowFile';
@@ -23,9 +25,11 @@ import { compileProjectRun, validateLink, workflowEntryNodes } from './lib/workf
 import { examplesProjectId, frameId, personalProjectId, placementKey, type WorkspaceSelection } from './lib/workspaceLayout';
 import { getSelectedWorkflow, useWorkflowStore } from './stores/useWorkflowStore';
 import { useSystemStore } from './stores/useSystemStore';
-import type { AgentNodeData, PluginSummary, WorkflowNode, WorkflowRun } from './types';
+import type { AgentNodeData, AgentRole, PluginSummary, WorkflowNode, WorkflowRun } from './types';
 
 const button = 'inline-flex items-center justify-center gap-1.5 rounded-lg border border-gray-300 bg-white px-2.5 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50';
+const noProjectRoles: readonly AgentRole[] = [];
+const roleOptionPrefix = 'role:';
 
 type WorkspaceDialog = { mode: 'project'; id?: string } | { mode: 'workflow'; id?: string; projectId: string };
 
@@ -44,12 +48,13 @@ function App() {
   const [showFrame, setShowFrame] = useState(true);
   const [showSettings, setShowSettings] = useState(false);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
-  const [nodeType, setNodeType] = useState<WorkflowNode['type']>('agent');
+  const [nodeChoice, setNodeChoice] = useState('agent');
   const [testAgent, setTestAgent] = useState<AgentNodeData | null>(null);
   const [showRunPanel, setShowRunPanel] = useState(false);
   const [exampleModelId, setExampleModelId] = useState('');
   const [showRunHistory, setShowRunHistory] = useState(false);
   const [showKnowledge, setShowKnowledge] = useState(false);
+  const [showRoles, setShowRoles] = useState(false);
   const [plugins, setPlugins] = useState<PluginSummary[] | null>(null);
   const [pluginError, setPluginError] = useState<Error | null>(null);
   const [fileBusy, setFileBusy] = useState(false);
@@ -70,10 +75,27 @@ function App() {
   const currentProjectId = selection?.kind === 'project' ? selection.id : isExample ? examplesProjectId : currentWorkflow && placements[placementKey(currentWorkflow.id)]?.projectId;
   const activeCanvasProjectId = currentProjectId ?? personalProjectId;
   const currentProjectName = currentProjectId === examplesProjectId ? projectText.examples : projectChoices.find(({ id }) => id === currentProjectId)?.name;
+  const currentProject = projects.find(({ id }) => id === currentProjectId);
+  const currentProjectRoles = currentProject?.agentRoles ?? noProjectRoles;
+  const selectedAgentData = selectedNode?.type === 'agent' ? selectedNode.data : undefined;
+  const nodeRole = currentProjectRoles.find(({ id }) => nodeChoice === roleOptionPrefix + id);
+  const nodeType = nodeChoice === 'input' || nodeChoice === 'condition' || nodeChoice === 'output' ? nodeChoice : 'agent';
+  const availableNodeChoice = nodeRole ? nodeChoice : nodeType;
+  if (nodeChoice !== availableNodeChoice) setNodeChoice(availableNodeChoice);
   const selectedDraft = currentWorkflow && placements[placementKey(currentWorkflow.id)]?.draft;
-  const selectedProject = selection?.kind === 'project' ? projects.find(({ id }) => id === selection.id) : undefined;
+  const selectedProject = selection?.kind === 'project' ? currentProject : undefined;
   const knowledgeProjectId = currentProjectId === examplesProjectId || loadError ? undefined : currentProjectId;
-  const knowledgeLibrary = useKnowledgeDocuments(showKnowledge || selectedNode?.type === 'agent' ? knowledgeProjectId : undefined);
+  const knowledgeLibrary = useKnowledgeDocuments(showRoles || showKnowledge || selectedAgentData ? knowledgeProjectId : undefined);
+  const agentResources = {
+    plugins,
+    pluginError,
+    knowledge: knowledgeProjectId ? {
+      projectId: knowledgeProjectId,
+      documents: knowledgeLibrary.documents,
+      error: knowledgeLibrary.error,
+      onOpen: () => setShowKnowledge(true),
+    } : undefined,
+  };
   const projectGraph = useMemo(() => {
     if (!selectedProject || !currentProjectName) return;
     const allWorkflows = savedWorkflows.filter(({ id }) => placements[placementKey(id)]?.projectId === selectedProject.id);
@@ -114,7 +136,7 @@ function App() {
       projectId: project.id,
       projectName,
       dailyAt: project.dailyAt,
-      request: createWorkflowRunRequest(compiled.workflow, inputs, compiled.options, true),
+      request: createWorkflowRunRequest(compiled.workflow, inputs, compiled.options, true, project.agentRoles),
     }];
   }), [projects, savedWorkflows, placements, links, projectText.personal, systemConfig]);
   const runTarget = currentWorkflow ?? projectGraph?.run?.workflow;
@@ -175,6 +197,7 @@ function App() {
     setExampleModelId('');
     setTestAgent(null);
     setShowKnowledge(false);
+    setShowRoles(false);
     setFileNotice(null);
     if (!preserveRun) execution.reset();
   }
@@ -244,7 +267,7 @@ function App() {
       case 'agent':
         node = {
           ...base, type: 'agent',
-          data: { label: nodeMessages.newAgent, role: '', modelId: '', systemPrompt: '', pluginIds: [] },
+          data: nodeRole ? { label: nodeRole.name, roleId: nodeRole.id } : { label: nodeMessages.newAgent, ...emptyAgentSettings },
         };
         break;
       case 'input':
@@ -274,7 +297,7 @@ function App() {
           const imported = getSelectedWorkflow(useWorkflowStore.getState());
           if (imported) setFileNotice({ text: ({ workspace }) => workspace.imported(imported.metadata.name) });
         }
-      } else if (currentWorkflow && await exportWorkflow(currentWorkflow)) {
+      } else if (currentWorkflow && await exportWorkflow(currentWorkflow, currentProjectRoles)) {
         setFileNotice({ text: ({ workspace }) => workspace.exported(currentWorkflow.metadata.name) });
       }
     } catch (problem) {
@@ -321,20 +344,30 @@ function App() {
           {selection?.kind === 'workflow' && <div className="flex gap-1">
             <select
               aria-label={canvas.nodeType}
-              value={nodeType}
+              value={availableNodeChoice}
               disabled={!canManage}
-              onChange={(event) => setNodeType(event.target.value as WorkflowNode['type'])}
-              className={button}
+              onChange={(event) => setNodeChoice(event.target.value)}
+              className={button + ' max-w-48 truncate'}
             >
               <option value="agent">{canvas.types.agent}</option>
               <option value="input">{canvas.types.input}</option>
               <option value="condition">{canvas.types.condition}</option>
               <option value="output">{canvas.types.output}</option>
+              {currentProjectRoles.length > 0 && (
+                <optgroup label={projectText.agentRoles}>
+                  {currentProjectRoles.map(({ id, name }) => <option key={id} value={roleOptionPrefix + id}>{name}</option>)}
+                </optgroup>
+              )}
             </select>
             <button onClick={addWorkflowNode} disabled={!canManage} className={button}>
               <Plus className="h-4 w-4" /> {workspace.addNode}
             </button>
           </div>}
+          {currentProject && (
+            <button type="button" disabled={!canManage} onClick={() => setShowRoles(true)} className={button}>
+              <ContactRound aria-hidden="true" className="h-4 w-4" /> {projectText.agentRoles}
+            </button>
+          )}
           <button type="button" onClick={() => setShowPlanner(true)} disabled={!canManage} className={button}>
             <Sparkles aria-hidden="true" className="h-4 w-4 text-blue-600" /> {workflowPlanner.open}
           </button>
@@ -344,8 +377,8 @@ function App() {
           <button onClick={() => void handleFile('export')} disabled={fileBusy || !currentWorkflow} className={button}>
             <Download className="h-4 w-4" /> {workspace.exportWorkflow}
           </button>
-          {selectedNode?.type === 'agent' && !showRunPanel && !readOnly && (
-            <button onClick={() => setTestAgent(selectedNode.data)} className={button}>
+          {selectedAgentData && !showRunPanel && !readOnly && (
+            <button onClick={() => setTestAgent(resolveAgent(selectedAgentData, currentProjectRoles))} className={button}>
               <TestTube2 className="h-4 w-4" /> {workspace.testNode}
             </button>
           )}
@@ -398,7 +431,7 @@ function App() {
             <ReactFlowProvider key={activeCanvasProjectId}>
               <FlowEditor
                 projectId={activeCanvasProjectId}
-                locked={running || fileBusy || !!loadError}
+                locked={running || fileBusy || !!loadError || showRoles}
                 historyBlocked={showSettings || showRunHistory || showKnowledge || showPlanner || !!workspaceDialog || !!testAgent}
                 selection={selection}
                 selectedNodeId={selectedNodeId}
@@ -482,22 +515,30 @@ function App() {
             <NodePropertiesPanel
               key={selectedKey + ':' + selectedNode.id}
               nodeData={selectedNode.data}
-              plugins={plugins}
-              pluginError={pluginError}
-              knowledge={knowledgeProjectId ? {
-                projectId: knowledgeProjectId,
-                documents: knowledgeLibrary.documents,
-                error: knowledgeLibrary.error,
-                onOpen: () => setShowKnowledge(true),
-              } : undefined}
-              readOnly={isExample}
+              roles={currentProjectRoles}
+              {...agentResources}
+              readOnly={readOnly || fileBusy}
               onClose={() => setSelectedNodeId(null)}
-              onSave={(data) => {
-                const workflow = getSelectedWorkflow(useWorkflowStore.getState());
+              onSave={(data, role, newRoleName) => {
+                const state = useWorkflowStore.getState();
+                const workflow = getSelectedWorkflow(state);
                 if (execution.isActive() || workflow?.id !== currentWorkflow.id ||
-                  workflow.nodes.find((node) => node.id === selectedNode.id)?.data !== selectedNode.data) return;
-                updateNodeData(currentWorkflow.id, selectedNode.id, data);
+                  workflow.nodes.find((node) => node.id === selectedNode.id)?.data !== selectedNode.data || !knowledgeProjectId) return;
+                if (role && !state.workspace.projects.find(({ id }) => id === knowledgeProjectId)?.agentRoles.includes(role)) {
+                  throw new LocalizedError(({ projects }) => projects.roleSaveConflict);
+                }
+                state.saveAgentNode(
+                  knowledgeProjectId,
+                  currentWorkflow.id,
+                  selectedNode.id,
+                  data,
+                  role?.id,
+                  newRoleName,
+                );
                 setSelectedNodeId((id) => id === selectedNode.id ? null : id);
+              }}
+              onDeleteRole={(roleId) => {
+                if (knowledgeProjectId) useWorkflowStore.getState().deleteAgentRole(knowledgeProjectId, roleId);
               }}
             />
           </div>
@@ -569,6 +610,7 @@ function App() {
           <WorkflowRunPanel
             key={selectedKey}
             workflow={runTarget}
+            agentRoles={currentProjectRoles}
             execution={execution}
             run={canvasRun}
             onResume={resumeRun}
@@ -601,8 +643,13 @@ function App() {
         onRefreshPlugins={refreshPlugins}
       />
       {testAgent && knowledgeProjectId && <AgentTester nodeData={testAgent} projectId={knowledgeProjectId} onClose={() => setTestAgent(null)} />}
+      {showRoles && currentProject && currentProjectName && (
+        <ProjectRolesDialog key={'roles:' + currentProject.id} project={currentProject} projectName={currentProjectName}
+          workflows={savedWorkflows.filter(({ id }) => placements[placementKey(id)]?.projectId === currentProject.id)}
+          disabled={!canManage} onClose={() => setShowRoles(false)} {...agentResources} />
+      )}
       {showKnowledge && knowledgeProjectId && (
-        <ProjectKnowledgeDialog key={knowledgeProjectId} projectId={knowledgeProjectId} projects={projectChoices}
+        <ProjectKnowledgeDialog key={'knowledge:' + knowledgeProjectId} projectId={knowledgeProjectId} projects={projectChoices}
           library={knowledgeLibrary} savingProject={saving} onClose={() => setShowKnowledge(false)} />
       )}
       {showRunHistory && <WorkflowHistoryDialog liveRun={execution.run} onResume={resumeRun} onClose={() => setShowRunHistory(false)} fileBusy={fileBusy} onFileBusyChange={setFileBusy} />}
