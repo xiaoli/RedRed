@@ -1,5 +1,7 @@
 import type { AgentRole, AgentSettings } from '../types';
 
+export type PlannedRoleChoice = { kind: 'existing'; roleId: string } | { kind: 'new'; name: string };
+
 type ConditionFieldType = 'boolean' | 'string';
 
 function record(value: unknown): Record<string, unknown> | undefined {

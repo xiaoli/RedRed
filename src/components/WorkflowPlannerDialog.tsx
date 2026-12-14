@@ -5,7 +5,7 @@ import { Loader2, Sparkles, X } from 'lucide-react';
 import { planWorkflow } from '../lib/api';
 import { LocalizedError, asError, errorText, useMessages } from '../lib/i18n';
 import { isReviewFeedback } from '../lib/workflowLinks';
-import { fitsPlannedOutput } from '../lib/workflowPlan';
+import { fitsPlannedOutput, type PlannedRoleChoice } from '../lib/workflowPlan';
 import { useSystemStore } from '../stores/useSystemStore';
 import type { AgentRole, Workflow } from '../types';
 import { availableModelOptions } from '../utils/modelConfig';
@@ -20,10 +20,12 @@ interface WorkflowPlannerDialogProps {
   initialProjectId: string;
   onClose: () => void;
   onSettings: () => void;
-  onSave: (workflow: Workflow, projectId: string) => void;
+  onSave: (workflow: Workflow, projectId: string, roleChoices: ReadonlyMap<string, PlannedRoleChoice>) => void;
 }
 
-type WorkflowDraft = Awaited<ReturnType<typeof planWorkflow>> & { roleChoices: Map<string, string> };
+type WorkflowDraft = Awaited<ReturnType<typeof planWorkflow>> & {
+  roleChoices: Map<string, PlannedRoleChoice>;
+};
 
 const control = 'w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 disabled:bg-slate-50';
 const button = 'inline-flex items-center justify-center gap-1.5 rounded-md px-3 py-2 text-sm font-medium disabled:opacity-50';
@@ -31,6 +33,8 @@ const nodeTypes = { agent: AgentNode, input: TextNode, condition: ConditionNode,
 const edgeTypes = { reviewFeedback: ReviewFeedbackEdge };
 const fitViewOptions = { padding: 0.18, maxZoom: 1 };
 const reviewColor = '#b45309';
+const roleOptionPrefix = 'role:';
+const newRoleOption = 'new';
 
 export function WorkflowPlannerDialog({ projects, initialProjectId, onClose, onSettings, onSave }: WorkflowPlannerDialogProps) {
   const messages = useMessages();
@@ -55,14 +59,24 @@ export function WorkflowPlannerDialog({ projects, initialProjectId, onClose, onS
   const canPlan = desktop && available && !!project && !!goal.trim() && !planning;
   const preview = showPreview ? draft : null;
   const boundRoles = new Map<string, AgentRole>();
+  let invalidBindings = false;
+  let invalidRoleNames = false;
   if (preview) {
-    for (const node of preview.workflow.nodes) {
-      if (node.type !== 'agent' || 'roleId' in node.data) continue;
-      const role = roles.find(({ id }) => id === preview.roleChoices.get(node.id));
-      if (role && fitsPlannedOutput(role, node.data.outputSchema)) boundRoles.set(node.id, role);
+    for (const [nodeId, choice] of preview.roleChoices) {
+      if (choice.kind === 'new') {
+        if (!choice.name.trim()) invalidRoleNames = true;
+        continue;
+      }
+      const node = preview.workflow.nodes.find(({ id }) => id === nodeId);
+      const role = roles.find(({ id }) => id === choice.roleId);
+      if (node?.type === 'agent' && !('roleId' in node.data) && role && fitsPlannedOutput(role, node.data.outputSchema)) {
+        boundRoles.set(nodeId, role);
+      } else {
+        invalidBindings = true;
+      }
     }
   }
-  const invalidBindings = !!preview && boundRoles.size !== preview.roleChoices.size;
+  const canSave = available && !planning && !invalidBindings && !invalidRoleNames;
 
   useEffect(() => {
     const element = dialog.current;
@@ -90,26 +104,21 @@ export function WorkflowPlannerDialog({ projects, initialProjectId, onClose, onS
     }
   }
 
-  function chooseRole(nodeId: string, roleId: string) {
+  function chooseRole(nodeId: string, choice?: PlannedRoleChoice) {
     setError(null);
     setDraft((current) => {
       if (!current) return current;
       const roleChoices = new Map(current.roleChoices);
-      if (roleId) roleChoices.set(nodeId, roleId);
+      if (choice) roleChoices.set(nodeId, choice);
       else roleChoices.delete(nodeId);
       return { ...current, roleChoices };
     });
   }
 
   function save() {
-    if (!preview || invalidBindings || !project) return;
-    const { workflow } = preview;
-    const nodes = workflow.nodes.map((node) => {
-      const role = boundRoles.get(node.id);
-      return node.type === 'agent' && role ? { ...node, data: { label: node.data.label, roleId: role.id } } : node;
-    });
+    if (!preview || !project || !canSave) return;
     try {
-      onSave({ ...workflow, nodes }, project.id);
+      onSave(preview.workflow, project.id, preview.roleChoices);
     } catch (problem) {
       const error = asError(problem);
       setError(new LocalizedError((messages) => messages.workflowPlanner.saveError(errorText(error, messages))));
@@ -197,6 +206,7 @@ export function WorkflowPlannerDialog({ projects, initialProjectId, onClose, onS
           )}
           {error && <p role="alert" className="break-words rounded-md bg-red-50 p-3 text-sm text-red-800">{errorText(error, messages)}</p>}
           {invalidBindings && <p role="alert" className="text-sm text-red-800">{text.invalidBindings}</p>}
+          {invalidRoleNames && <p id="workflow-planner-role-name-error" role="alert" className="text-sm text-red-800">{text.missingRoleName}</p>}
           {planning && <p role="status" className="text-sm text-slate-700">{text.generating}</p>}
           {preview && <WorkflowPlanPreview key={preview.workflow.id} draft={preview} roles={roles} boundRoles={boundRoles}
             disabled={planning} onChooseRole={chooseRole} />}
@@ -224,7 +234,7 @@ export function WorkflowPlannerDialog({ projects, initialProjectId, onClose, onS
           {preview && (
             <button
               type="button"
-              disabled={!available || planning || !project || invalidBindings}
+              disabled={!project || !canSave}
               onClick={save}
               className={button + ' bg-blue-600 text-white hover:bg-blue-700'}
             >
@@ -242,7 +252,7 @@ interface WorkflowPlanPreviewProps {
   roles: readonly AgentRole[];
   boundRoles: ReadonlyMap<string, AgentRole>;
   disabled: boolean;
-  onChooseRole: (nodeId: string, roleId: string) => void;
+  onChooseRole: (nodeId: string, choice?: PlannedRoleChoice) => void;
 }
 
 function WorkflowPlanPreview({ draft, roles, boundRoles, disabled, onChooseRole }: WorkflowPlanPreviewProps) {
@@ -255,13 +265,20 @@ function WorkflowPlanPreview({ draft, roles, boundRoles, disabled, onChooseRole 
   const selected = workflow.nodes.find(({ id }) => id === selectedId);
   const plannedAgent = selected?.type === 'agent' && !('roleId' in selected.data) ? selected.data : undefined;
   const boundRole = boundRoles.get(selectedId);
-  const roleChoice = roleChoices.get(selectedId) ?? '';
+  const choice = roleChoices.get(selectedId);
+  const roleId = choice?.kind === 'existing' ? choice.roleId : undefined;
+  const newRoleName = choice?.kind === 'new' ? choice.name : undefined;
+  const roleOption = newRoleName !== undefined ? newRoleOption : roleId ? roleOptionPrefix + roleId : '';
+  const missingRoleName = newRoleName !== undefined && !newRoleName.trim();
   const suggestion = roles.find(({ id }) => id === roleSuggestions.get(selectedId));
   const settings = boundRole?.data ?? plannedAgent;
   const model = useSystemStore((state) => state.getModelById(settings?.modelId ?? '')?.model.name);
   const nodes = workflow.nodes.map((node) => {
     const role = boundRoles.get(node.id);
-    return role ? { ...node, data: { ...role.data, label: node.data.label, projectRoleName: role.name } } : node;
+    const choice = roleChoices.get(node.id);
+    if (role) return { ...node, data: { ...role.data, label: node.data.label, projectRoleName: role.name } };
+    if (choice?.kind === 'new') return { ...node, data: { ...node.data, projectRoleName: choice.name.trim() } };
+    return node;
   });
   const edges = useMemo(() => {
     const byId = new Map(workflow.nodes.map((node) => [node.id, node]));
@@ -315,7 +332,8 @@ function WorkflowPlanPreview({ draft, roles, boundRoles, disabled, onChooseRole 
             <label htmlFor={inspectFieldId} className="block text-sm font-medium text-slate-700">{text.inspect}</label>
             <select id={inspectFieldId} value={selectedId} onChange={(event) => setSelectedId(event.target.value)} className={control + ' truncate'}>
               {workflow.nodes.map(({ id, type, data }) => {
-                const name = boundRoles.get(id)?.name;
+                const choice = roleChoices.get(id);
+                const name = choice?.kind === 'new' ? choice.name.trim() || nodeText.saveAsProjectRole : boundRoles.get(id)?.name;
                 const suggestion = roles.find((role) => role.id === roleSuggestions.get(id));
                 const roleLabel = name ?? (suggestion ? text.suggestedRole(suggestion.name) : '');
                 return <option key={id} value={id}>{[canvas.types[type], data.label, roleLabel].filter(Boolean).join(' · ')}</option>;
@@ -323,24 +341,38 @@ function WorkflowPlanPreview({ draft, roles, boundRoles, disabled, onChooseRole 
             </select>
           </div>
           <div className="min-h-0 space-y-2 overflow-y-auto break-words text-sm text-slate-700">
-            {plannedAgent && (roles.length > 0 || roleChoice) && (
+            {plannedAgent && (
               <div className="space-y-1.5">
                 <label htmlFor={roleFieldId} className="block text-sm font-medium text-slate-700">{nodeText.projectRole}</label>
-                <select id={roleFieldId} value={roleChoice} onChange={(event) => onChooseRole(selectedId, event.target.value)} disabled={disabled}
-                  className={control + ' truncate'}>
+                <select id={roleFieldId} value={roleOption} disabled={disabled} className={control + ' truncate'} onChange={(event) => {
+                  const option = event.target.value;
+                  if (option === newRoleOption) onChooseRole(selectedId, { kind: 'new', name: plannedAgent.label });
+                  else onChooseRole(selectedId, option ? { kind: 'existing', roleId: option.slice(roleOptionPrefix.length) } : undefined);
+                }}>
                   <option value="">{nodeText.independentAgent}</option>
-                  {roleChoice && !roles.some(({ id }) => id === roleChoice) && <option value={roleChoice} disabled>{text.roleUnavailable}</option>}
+                  <option value={newRoleOption}>{nodeText.saveAsProjectRole}</option>
+                  {roleId && !roles.some(({ id }) => id === roleId) && <option value={roleOption} disabled>{text.roleUnavailable}</option>}
                   {roles.map((role) => {
                     const compatible = fitsPlannedOutput(role, plannedAgent.outputSchema);
                     const label = compatible ? role.name : text.incompatibleRole(role.name);
-                    return <option key={role.id} value={role.id} disabled={!compatible}>{label}</option>;
+                    return <option key={role.id} value={roleOptionPrefix + role.id} disabled={!compatible}>{label}</option>;
                   })}
                 </select>
-                {suggestion && !boundRole && fitsPlannedOutput(suggestion, plannedAgent.outputSchema) && (
-                  <button type="button" disabled={disabled} onClick={() => onChooseRole(selectedId, suggestion.id)}
+                {suggestion && !boundRole && newRoleName === undefined && fitsPlannedOutput(suggestion, plannedAgent.outputSchema) && (
+                  <button type="button" disabled={disabled}
+                    onClick={() => onChooseRole(selectedId, { kind: 'existing', roleId: suggestion.id })}
                     className="text-left text-sm font-medium text-blue-700 hover:underline disabled:opacity-50">
                     {text.useSuggestedRole(suggestion.name)}
                   </button>
+                )}
+                {newRoleName !== undefined && (
+                  <label className="block space-y-1.5 text-sm font-medium text-slate-700">
+                    <span>{nodeText.projectRoleName}</span>
+                    <input value={newRoleName} disabled={disabled} aria-invalid={missingRoleName}
+                      aria-describedby={missingRoleName ? 'workflow-planner-role-name-error' : undefined}
+                      onChange={(event) => onChooseRole(selectedId, { kind: 'new', name: event.target.value })}
+                      placeholder={nodeText.projectRoleNamePlaceholder} className={control} />
+                  </label>
                 )}
               </div>
             )}

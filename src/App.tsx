@@ -662,9 +662,9 @@ function App() {
             setShowPlanner(false);
             setShowSettings(true);
           }}
-          onSave={(draft, projectId) => {
+          onSave={(draft, projectId, roleChoices) => {
             if (!canManage || execution.isActive()) return;
-            changeSelection(() => useWorkflowStore.getState().saveWorkflowDraft(draft, projectId), true);
+            changeSelection(() => useWorkflowStore.getState().saveWorkflowDraft(draft, projectId, roleChoices), true);
             setShowPlanner(false);
           }}
         />

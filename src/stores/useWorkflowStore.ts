@@ -2,11 +2,12 @@ import { create } from 'zustand';
 import type { XYPosition } from '@xyflow/react';
 import type { AgentNode, AgentNodeData, AgentRole, AgentRoleReference, AgentSettings, Workflow, WorkflowNode } from '../types';
 import { referencedRoleIds } from '../lib/agentRoles';
-import { asError, getLocale, getMessages, type Locale } from '../lib/i18n';
+import { LocalizedError, asError, getLocale, getMessages, type Locale } from '../lib/i18n';
 import { defaultExampleId, getWorkflowExamples } from '../lib/workflowExamples';
 import { createId, normalizeWorkflow, validateWorkflowRoles, type WorkflowFile } from '../lib/workflowFile';
 import { readWorkflowLibrary, writeWorkflowLibrary } from '../lib/workflowLibrary';
 import type { WorkflowLibraryContents, WorkflowSelection } from '../lib/workflowLibrary';
+import { fitsPlannedOutput, type PlannedRoleChoice } from '../lib/workflowPlan';
 import { emptyWorkspace, examplesProjectId, personalProjectId, placeUnpositionedFrames, placementKey, type WorkspaceLayout, type WorkspaceProject, type WorkspaceSelection, type WorkspaceViewport } from '../lib/workspaceLayout';
 import { validateLink, type LinkError, type WorkflowLink } from '../lib/workflowLinks';
 
@@ -38,7 +39,7 @@ interface WorkflowStore extends WorkflowLibraryContents {
   setProjectSchedule: (id: string, dailyAt: string | null) => void;
   setProjectScheduleInput: (id: string, inputId: string, value: string) => void;
   createWorkflow: (name: string, projectId: string) => void;
-  saveWorkflowDraft: (workflow: Workflow, projectId: string) => void;
+  saveWorkflowDraft: (workflow: Workflow, projectId: string, roleChoices?: ReadonlyMap<string, PlannedRoleChoice>) => void;
   activateWorkflow: (id: string) => void;
   importWorkflow: (file: WorkflowFile) => void;
   copyWorkflow: (selection: WorkflowSelection) => void;
@@ -206,26 +207,30 @@ export const useWorkflowStore = create<WorkflowStore>()((set, get) => {
     void retrySave();
   }
 
+  function insertWorkflow(workflow: Workflow, workspace: WorkspaceLayout, projectId: string, draft?: true) {
+    const workflows = [workflow, ...get().workflows];
+    const placements = {
+      ...workspace.placements,
+      [placementKey(workflow.id)]: { projectId, position: null, priority: 0, draft },
+    };
+    commit({
+      workflows,
+      selection: { kind: 'workflow', id: workflow.id },
+      workspace: placeUnpositionedFrames({ ...workspace, placements }, workflows),
+    });
+  }
+
   function addWorkflow(workflow: Workflow, projectId: string, draft?: true, importedRoles?: readonly AgentRole[]) {
-    const { workflows, loading, loadError, workspace } = get();
+    const { loading, loadError, workspace } = get();
     if (loading || loadError) return;
     const destination = workspace.projects.find(({ id }) => id === projectId)
       ?? workspace.projects.find(({ id }) => id === personalProjectId)!;
     validateWorkflowRoles(workflow, importedRoles ?? destination.agentRoles);
     const copied = importedRoles?.length ? copyRoles(destination, importedRoles, [workflow]) : undefined;
-    const nextWorkflows = [copied ? copied.remap(workflow) : workflow, ...workflows];
-    const projects = copied && copied.project !== destination
-      ? workspace.projects.map((project) => project === destination ? copied.project : project)
-      : workspace.projects;
-    const placements = {
-      ...workspace.placements,
-      [placementKey(workflow.id)]: { projectId: destination.id, position: null, priority: 0, draft },
-    };
-    commit({
-      workflows: nextWorkflows,
-      selection: { kind: 'workflow', id: workflow.id },
-      workspace: placeUnpositionedFrames({ ...workspace, projects, placements }, nextWorkflows),
-    });
+    const nextWorkspace = copied && copied.project !== destination
+      ? withAgentRoles(workspace, destination, copied.project.agentRoles)
+      : workspace;
+    insertWorkflow(copied?.remap(workflow) ?? workflow, nextWorkspace, destination.id, draft);
   }
 
   function editableWorkflow(id: string) {
@@ -422,12 +427,45 @@ export const useWorkflowStore = create<WorkflowStore>()((set, get) => {
       }, projectId);
     },
 
-    saveWorkflowDraft: (workflow, projectId) => {
-      const { workflows, workspace } = get();
-      if (workflows.some(({ id }) => id === workflow.id) ||
-          !workspace.projects.some((project) => project.id === projectId)) return;
+    saveWorkflowDraft: (workflow, projectId, roleChoices) => {
+      const { workflows, workspace, loading, loadError } = get();
+      const project = workspace.projects.find(({ id }) => id === projectId);
+      if (loading || loadError || !project || workflows.some(({ id }) => id === workflow.id)) {
+        throw new LocalizedError(({ workflowPlanner }) => workflowPlanner.draftUnavailable);
+      }
+
+      const nodes = [...workflow.nodes];
+      const agentRoles = [...project.agentRoles];
+      for (const [nodeId, choice] of roleChoices ?? []) {
+        const index = nodes.findIndex(({ id }) => id === nodeId);
+        const node = nodes[index];
+        if (node?.type !== 'agent' || 'roleId' in node.data) {
+          throw new LocalizedError(({ workflowPlanner }) => workflowPlanner.invalidDraft);
+        }
+        const { label, ...settings } = node.data;
+        let role: AgentRole;
+        if (choice.kind === 'new') {
+          const name = choice.name.trim();
+          if (!name) throw new LocalizedError(({ workflowPlanner }) => workflowPlanner.missingRoleName);
+          role = newAgentRole(name, settings, agentRoles);
+          agentRoles.push(role);
+        } else {
+          const existing = project.agentRoles.find(({ id }) => id === choice.roleId);
+          if (!existing || !fitsPlannedOutput(existing, settings.outputSchema)) {
+            throw new LocalizedError(({ workflowPlanner }) => workflowPlanner.invalidBindings);
+          }
+          role = existing;
+        }
+        nodes[index] = { ...node, data: { label, roleId: role.id } };
+      }
+
       const name = uniqueName(workflow.metadata.name, workflows.map(({ metadata }) => metadata));
-      addWorkflow({ ...workflow, metadata: { ...workflow.metadata, name } }, projectId, true);
+      const draft = { ...workflow, metadata: { ...workflow.metadata, name }, nodes };
+      validateWorkflowRoles(draft, agentRoles);
+      const nextWorkspace = agentRoles.length > project.agentRoles.length
+        ? withAgentRoles(workspace, project, agentRoles)
+        : workspace;
+      insertWorkflow(draft, nextWorkspace, projectId, true);
     },
 
     activateWorkflow: (id) => {
