@@ -1,45 +1,66 @@
 # RedRed
 
-RedRed 是一款可视化多 Agent 工作流桌面应用。每个项目拥有独立的可平移、缩放画布，Playground 示例也单独展示。放大后可以编辑输入、Agent、条件和输出节点，为每个 Agent 配置模型、指令、插件和知识资料。
+**English** · [简体中文](README.zh-CN.md)
 
-## 快速开始
+RedRed is a visual desktop app for designing and running multi-agent workflows. Each project has its own pannable, zoomable canvas, while built-in examples live in a separate Playground. Zoom in to edit Input, Agent, Condition, and Output nodes, then configure a model, instructions, plugins, and project knowledge for each Agent.
 
-macOS 安装包自带 Elixir 后台。打开 RedRed 时会启动后台。关闭主窗口或退出应用时，后台和正在运行的工作流会一起停止。 [构建指南](RUN_LOCALLY.md#构建)
+## Get started
 
-从源码运行时，需要安装 Node.js、Rust、Elixir、Erlang/OTP 和系统的 Tauri 开发依赖。按本地运行指南启动 Elixir 和桌面开发版。 [本地运行指南](RUN_LOCALLY.md)
+The packaged macOS app includes the Elixir backend and starts it when you open RedRed. Closing the main window or quitting the app stops the backend and any running workflows. [macOS build instructions](RUN_LOCALLY.md#构建)
 
-RedRed 默认使用英文。通过顶部工具栏的语言菜单即可切换为简体中文，应用会记住选择。内置示例随界面切换，复制后按复制时的语言保存在「我的工作流」。 [界面语言](RUN_LOCALLY.md#界面语言)
+To run from source, install Node.js, Rust, Elixir, Erlang/OTP, and the system dependencies for Tauri development. From the repository root, run `npm ci`. [Development prerequisites](RUN_LOCALLY.md#准备环境)
 
-从左侧「示例区」定位到「会议纪要整理」或「代码审查流程」。在运行面板选择已配置的兼容模型。代码审查流程可以一键安装随应用提供的审查插件。 [示例插件](examples/plugins/code-review/) · [会议纪要示例](examples/parallel-notes.workflow.json) · [代码审查示例](examples/code-review.workflow.json)
+Start the Elixir backend in one terminal.
 
-「试用发布行动清单」演示自动返工。验收 Agent 核对任务、负责人和截止时间，退回时把意见交给撰写 Agent。通过时输出清单。达到轮数上限时保留末稿和验收意见。 [运行说明](RUN_LOCALLY.md#运行试用发布行动清单)
+```sh
+cd backend
+mix local.hex --force
+mix local.rebar --force
+mix deps.get
+mix run --no-halt
+```
 
-Agent 报错或关停导致运行中断后，可从「运行历史」选择「重试并继续」。续跑沿用原始流程和输入，复用已完成节点，继续处理未完成的分支和验收轮次。 [续跑说明](RUN_LOCALLY.md#并行条件分支和运行历史)
+Run `npm run tauri:dev` from the repository root in a second terminal. [Local development guide (简体中文)](RUN_LOCALLY.md)
 
-任何工作流都可从入口载入 UTF-8 文本、Markdown、CSV 或 JSON。运行结果可以逐节点保存，也可以在实时面板或运行历史导出为 Markdown 和 JSON。 [文件输入和结果导出](RUN_LOCALLY.md#使用本地文件输入工作流)
+RedRed defaults to English. Use the language menu in the top toolbar to switch to Simplified Chinese. RedRed remembers your choice. Built-in examples follow the selected language, and copied examples keep the language used when you copied them. [Interface language](RUN_LOCALLY.md#界面语言)
 
-点击「复制到我的项目」可以在「我的工作流」中编辑示例。左侧项目树可以新建项目、添加工作流并切换项目画布。每个项目单独保存工作流布局和视角，重启后恢复。 [本地运行指南](RUN_LOCALLY.md#工作区画布)
+In **Settings → Model Providers**, enter the Base URL and API key for a Chat Completions-compatible provider and fetch its model list. If you already run Magpie on the same computer, you can choose **Connect local Magpie**. In the **Playground**, open **Quick Summary**, select an available model, and run it with the sample text. [Model setup](RUN_LOCALLY.md#获取模型和测试连接) · [Magpie setup](RUN_LOCALLY.md#连接-magpie)
 
-点击「AI 规划」可根据自然语言描述生成可预览的工作流草稿。确认后添加到项目画布，编辑 Agent 和连线，单独试跑，准备好后再纳入项目运行。 [AI 规划指南](RUN_LOCALLY.md#用-ai-规划工作流)
+## Build and run workflows
 
-在项目属性中导入 UTF-8 文本或 Markdown 知识资料，再由各 Agent 独立选择。资料保存在本机，可逐项授权给其他项目。运行时所选内容会发送到 Agent 配置的模型服务。工作流导出不包含项目知识库内容。 [本地运行指南](RUN_LOCALLY.md#项目知识库)
+Try **Meeting Minutes** to see parallel branches merge into one result. **Code Review** can install its bundled review plugin with one click. [Example plugin](examples/plugins/code-review/) · [Meeting Minutes workflow](examples/parallel-notes.workflow.json) · [Code Review workflow](examples/code-review.workflow.json)
 
-项目设置支持每日定时运行，可保存计划输入，并沿用项目内的工作流交接和调度规则。定时触发按电脑本地时间运行，运行记录会标记触发来源。 [定时运行说明](RUN_LOCALLY.md#设置项目每日定时运行)
+**Trial Launch Checklist** demonstrates automatic review and revision. A reviewer checks the tasks, owners, and deadlines, then sends feedback to the writing Agent when changes are needed. When the checklist passes review, the workflow outputs the approved version. If it reaches the review limit, RedRed keeps the latest draft and review feedback. [Run the trial launch checklist](RUN_LOCALLY.md#运行试用发布行动清单)
 
-## 架构
+Open **Run history** to inspect failed or interrupted runs. When **Retry and continue** is available, RedRed resumes with the original workflow and inputs, reuses completed nodes, and continues unfinished branches and review rounds. [Resume a workflow run](RUN_LOCALLY.md#并行条件分支和运行历史)
 
-- **Project** 拥有独立画布并组织一组工作流。切换项目时只加载当前项目的工作流画布。项目运行时，上游输出可以通过交接连线传给下游输入。项目可选择按就绪顺序排队，或让高优先级工作流的就绪节点先运行。
-- **Workflow** 是由节点和有向连线构成的图。独立节点可以并行运行。条件节点读取上游 JSON 的顶层布尔字段，沿「是」或「否」出口传递结果。启用返工时，验收失败可在指定轮数内退回撰写 Agent。汇合节点按连线顺序接收实际到达的结果。
-- **Agent** 保存模型、角色、系统指令、输出格式、零到多个已启用的插件，以及用户选择的项目知识资料。输出可以是文本，也可以是经本地 JSON Schema 校验的 JSON 对象。多个 Agent 可以引用同一个已安装的插件包。
-- **Project knowledge** 是保存在本机的 UTF-8 文本资料。用户明确决定 Agent 可以读取哪些属于当前项目或已共享到当前项目的资料。知识资料在运行时随任务内容发送给模型服务。
-- **Plugin** 是从目录安装的扩展包，可以包含 `SKILL.md` 技能和 MCP 连接。技能提供工作说明，MCP 连接把服务器上的可调用工具提供给 Agent。 [插件设计与格式](docs/AGENT_PLUGINS_DESIGN.md)
+Workflow inputs can load local UTF-8 text, Markdown, CSV, or JSON files. Save results from individual nodes, or export them as Markdown or JSON from the live run panel or run history. [File inputs and result exports](RUN_LOCALLY.md#使用本地文件输入工作流)
 
-React、TypeScript 和 React Flow 负责画布与交互。Rust 负责 Tauri 桌面桥接，包括原生窗口、文件选择及导入导出、内置 Elixir 进程的启停，以及界面与后台之间的本机通信。Elixir 负责运行工作流和 Agent、测试模型连接、管理插件与知识资料、派发定时项目，以及保存工作区和运行历史。 [插件运行方式](docs/AGENT_PLUGINS_DESIGN.md#agent-运行)
+Choose **Copy to my projects** to edit a Playground example. Use the project tree to create projects, add workflows, and switch project canvases. RedRed saves each project's workflow layout and canvas view and restores them on the next launch. [Project canvases](RUN_LOCALLY.md#工作区画布)
 
-工作流可以导入和导出为 JSON。导入会添加到当前项目，或添加到默认的「我的工作流」。导出文件包含节点、工作流内部连线、输出 Schema、模型引用和插件 ID。项目归属、交接连线和视角保存在本机工作区。模型凭据与 MCP 配置存放在当前安装的应用中。运行时，RedRed 会把输入和输出 Schema 发给所选模型，并按工具调用把参数发给对应的 MCP 服务器。
+Choose **Plan with AI** to generate a workflow draft from a natural-language goal. Review the preview, add the draft to a project canvas, edit its Agents and connections, and test it on its own before including it in a project run. [Plan a workflow with AI](RUN_LOCALLY.md#用-ai-规划工作流)
 
-## 参与开发
+Open the **Role library** to create, edit, or copy Agent roles at the project level. In a workflow, pick a role from the node menu and click **Add node**. You can also save an existing Agent's settings as a project role. Nodes that share a role pick up subsequent changes. [Reuse project roles](RUN_LOCALLY.md#复用项目角色)
 
-参见 [本地运行指南](RUN_LOCALLY.md)、[贡献指南](CONTRIBUTING.md) 和 [路线图](TODO.md)。
+Import UTF-8 text or Markdown into a project's knowledge base and choose which documents each Agent can use. You can explicitly share individual documents with other projects. RedRed sends the selected content to the Agent's configured model service at runtime. [Project knowledge](RUN_LOCALLY.md#项目知识库)
 
-RedRed 采用 MIT 许可证。React Flow、MCP 和 YAML 解析依赖的许可可在「系统设置 → 关于」查看。 [MIT 许可证](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.txt)
+Project settings support daily scheduled runs with saved inputs, workflow handoffs, and project scheduling rules while RedRed is open. Schedules use the computer's local time, and run history records the trigger type. [Daily project schedules](RUN_LOCALLY.md#设置项目每日定时运行)
+
+## Architecture
+
+- **Project** owns an independent canvas, a set of workflows, and reusable Agent roles. The canvas loads the workflows for the selected project. During a project run, handoff connections can pass upstream outputs to downstream inputs. Projects can schedule ready tasks in arrival order or prioritize ready tasks from higher-priority workflows.
+- **Workflow** is a directed graph of nodes and connections. Independent nodes can run in parallel. Condition nodes read a top-level Boolean field from upstream JSON and route results through a Yes or No branch. When review loops are enabled, a failed review can send work back to a writing Agent for a configured number of rounds. Nodes that combine inputs receive results in connection order.
+- **Agent nodes** have their own names and can store their settings directly or reference a project role. They can return text or JSON objects validated locally against a JSON Schema.
+- **Agent roles** store the model, role description, system instructions, output format, enabled plugins, and selected knowledge for nodes that share those settings. Removing a role turns its linked nodes into independent Agents with their current settings. Moving a workflow to another project copies its required roles as needed, and new role copies start with an empty knowledge selection.
+- **Project knowledge** consists of local UTF-8 text documents. Users choose which documents in the current project, or shared with it, each Agent can read. Selected knowledge is sent to the configured model service at run time.
+- **Plugin** is an installable directory package that can contain `SKILL.md` skills and MCP connections. Skills provide task instructions. MCP connections expose tools provided by external servers. [Plugin design and format](docs/AGENT_PLUGINS_DESIGN.md)
+
+React, TypeScript, and React Flow power the interface and canvas. Rust provides the Tauri desktop bridge, including native windows, file dialogs, workflow import and export, Elixir process startup and shutdown, and local communication between the interface and backend. Elixir runs workflows and Agents, tests model connections, manages plugins and project knowledge, dispatches scheduled runs, and stores the workspace and run history. [Plugin runtime](docs/AGENT_PLUGINS_DESIGN.md#agent-运行)
+
+Workflows can be imported from and exported to JSON. Imports go into the current project or the default **My Workflows** project. An export includes nodes, internal connections, output schemas, model references, plugin IDs, and the portable settings for referenced roles. On import, RedRed reuses matching roles or creates local copies. Knowledge documents and their IDs, model credentials, and MCP connection credentials stay with the local installation. The local workspace also stores project placement, handoffs, and canvas views. At runtime, RedRed sends input and output schemas to the selected model and tool-call arguments to the corresponding MCP server.
+
+## Contributing
+
+See the [local development guide](RUN_LOCALLY.md), [contribution guide](CONTRIBUTING.md), and [roadmap](TODO.md).
+
+RedRed is licensed under the MIT License. Licenses for React Flow, MCP, and the YAML parsing dependencies are available under **Settings → About**. [MIT License](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.txt)
