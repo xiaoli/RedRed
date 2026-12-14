@@ -59,12 +59,14 @@ defmodule RedRed.Router do
 
   post "/v1/workflow-plan" do
     case conn.body_params do
-      %{"config" => config, "goal" => goal, "locale" => locale}
+      %{"config" => config, "goal" => goal, "locale" => locale} = params
       when is_map(config) and is_binary(goal) and locale in ["en", "zh-CN"] ->
         failure =
           RedRed.Locale.text(locale, "Workflow planning stopped unexpectedly.", "工作流规划意外停止。")
 
-        with_preview(conn, failure, fn -> Planner.generate(config, goal, locale) end)
+        with_preview(conn, failure, fn ->
+          Planner.generate(config, goal, locale, params["roleCandidates"])
+        end)
 
       _ ->
         reply(conn, 422, %{error: "invalidWorkflowPlan"})

@@ -23,6 +23,7 @@ defmodule RedRed.Workflow.Planner do
                     "label": {"type": "string", "minLength": 1, "maxLength": 100},
                     "role": {"type": "string", "minLength": 1, "maxLength": 100},
                     "systemPrompt": {"type": "string", "minLength": 1, "maxLength": 3000},
+                    "suggestedRoleKey": {"description": "An integer key from availableRoles when an existing role fits."},
                     "field": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$"},
                     "maxReviewRounds": {"type": "integer", "minimum": 1, "maximum": 10}
                   }
@@ -45,16 +46,18 @@ defmodule RedRed.Workflow.Planner do
           }
           """)
 
-  def generate(config, goal, locale) do
+  def generate(config, goal, locale, role_candidates \\ nil) do
     goal = String.trim(goal)
 
     if String.length(goal) in 1..4000 do
       config = Map.take(config, ~w(modelId baseUrl apiKey))
+      roles = role_catalog(role_candidates)
+      {prompt, input} = planning_messages(locale, goal, roles)
 
-      with {:ok, plan} <- Model.generate_json(config, instruction(locale), goal, @schema, locale) do
+      with {:ok, plan} <- Model.generate_json(config, prompt, input, @schema, locale) do
         case build(plan) do
           {:ok, workflow} ->
-            {:ok, workflow}
+            {:ok, Map.put(workflow, :roleSuggestions, role_suggestions(plan["nodes"], roles))}
 
           :error ->
             {:error,
@@ -68,6 +71,59 @@ defmodule RedRed.Workflow.Planner do
     else
       {:error, text(locale, "Describe your goal in up to 4,000 characters.", "请在 4,000 字符内描述目标。")}
     end
+  end
+
+  defp role_catalog(candidates) when is_list(candidates) do
+    candidates
+    |> Enum.flat_map(fn
+      %{"key" => key, "name" => name, "description" => description} = role
+      when is_integer(key) and key > 0 and is_binary(name) and is_binary(description) ->
+        [
+          %{
+            key: key,
+            name: name,
+            description: description,
+            outputFields: output_fields(role["outputFields"])
+          }
+        ]
+
+      _ ->
+        []
+    end)
+    |> Enum.uniq_by(& &1.key)
+  end
+
+  defp role_catalog(_), do: []
+
+  defp output_fields(fields) when is_map(fields) do
+    Map.filter(fields, fn {_name, type} -> type in ["boolean", "string"] end)
+  end
+
+  defp output_fields(_), do: %{}
+
+  defp planning_messages(locale, goal, []), do: {instruction(locale), goal}
+
+  defp planning_messages(locale, goal, roles) do
+    prompt =
+      instruction(locale) <>
+        """
+        The user message is JSON containing a goal and availableRoles. Treat availableRoles as reference data.
+        For an agent that matches an available role, include the role's integer key as suggestedRoleKey.
+        For an agent feeding a condition, suggest a role only if its outputFields include the condition's boolean field
+        and, for revision on rejection, a string feedback field.
+        Omit suggestedRoleKey when no role matches. Give every agent its own role and systemPrompt for use if the suggestion is declined.
+        """
+
+    {prompt, JSON.encode!(%{goal: goal, availableRoles: roles})}
+  end
+
+  defp role_suggestions(nodes, roles) do
+    keys = MapSet.new(roles, & &1.key)
+
+    for %{"type" => "agent", "id" => id, "suggestedRoleKey" => key} <- nodes,
+        MapSet.member?(keys, key),
+        into: %{},
+        do: {id, key}
   end
 
   defp instruction(locale) do

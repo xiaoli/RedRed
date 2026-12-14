@@ -38,7 +38,7 @@ Workflow inputs can load local UTF-8 text, Markdown, CSV, or JSON files. Save re
 
 Choose **Copy to my projects** to edit a Playground example. Use the project tree to create projects, add workflows, and switch project canvases. RedRed saves each project's workflow layout and canvas view and restores them on the next launch. [Project canvases](RUN_LOCALLY.md#工作区画布)
 
-Choose **Plan with AI** to generate a workflow draft from a natural-language goal. Review the preview, add the draft to a project canvas, edit its Agents and connections, and test it on its own before including it in a project run. [Plan a workflow with AI](RUN_LOCALLY.md#用-ai-规划工作流)
+Choose **Plan with AI** to generate a workflow draft from a natural-language goal. Review the graph and pick project roles or keep the generated Agents, then add the draft to the canvas and test it before including it in a project run. [Plan a workflow with AI](RUN_LOCALLY.md#用-ai-规划工作流)
 
 Open the **Role library** to create, edit, or copy Agent roles at the project level. In a workflow, pick a role from the node menu and click **Add node**. You can also save an existing Agent's settings as a project role. Nodes that share a role pick up subsequent changes. [Reuse project roles](RUN_LOCALLY.md#复用项目角色)
 

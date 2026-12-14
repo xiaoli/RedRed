@@ -71,7 +71,7 @@ function App() {
   const selectedNode = currentWorkflow?.nodes.find((node) => node.id === selectedNodeId);
   const managingWorkflow = useWorkflowStore((state) => workspaceDialog?.mode === 'workflow' ? state.workflows.find((workflow) => workflow.id === workspaceDialog.id) : undefined);
   const managingProject = workspaceDialog?.mode === 'project' ? projects.find(({ id }) => id === workspaceDialog.id) : undefined;
-  const projectChoices = projects.map(({ id, name }) => ({ id, name: name ?? projectText.personal }));
+  const projectChoices = projects.map(({ id, name, agentRoles }) => ({ id, name: name ?? projectText.personal, agentRoles }));
   const currentProjectId = selection?.kind === 'project' ? selection.id : isExample ? examplesProjectId : currentWorkflow && placements[placementKey(currentWorkflow.id)]?.projectId;
   const activeCanvasProjectId = currentProjectId ?? personalProjectId;
   const currentProjectName = currentProjectId === examplesProjectId ? projectText.examples : projectChoices.find(({ id }) => id === currentProjectId)?.name;

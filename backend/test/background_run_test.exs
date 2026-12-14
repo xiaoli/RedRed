@@ -439,6 +439,66 @@ defmodule RedRed.BackgroundRunTest do
     assert node(run, "checklist")["result"]["output"] == @approved_checklist
   end
 
+  test "planning suggests supplied roles without binding Agents or sending local settings" do
+    model = serve({ModelFixture, self()})
+    server = serve({RedRed.Router, "test-token"})
+    goal = "Draft and review a checklist"
+
+    payload = %{
+      goal: goal,
+      locale: "en",
+      config: %{baseUrl: model, modelId: "planner"},
+      roleCandidates: [
+        %{
+          key: 1,
+          name: "Checklist reviewer",
+          description: "Checks owners and deadlines",
+          outputFields: %{accepted: "boolean", feedback: "string"},
+          systemPrompt: "Local reviewer instructions",
+          knowledgeIds: ["local-notes"],
+          pluginIds: ["local-plugin"]
+        }
+      ]
+    }
+
+    result = Task.async(fn -> request(server, :post, "/v1/workflow-plan", json: payload) end)
+    assert_receive {:model_request, fixture, completion}, 2_000
+
+    assert JSON.decode!(user_input(completion)) == %{
+             "goal" => goal,
+             "availableRoles" => [
+               %{
+                 "key" => 1,
+                 "name" => "Checklist reviewer",
+                 "description" => "Checks owners and deadlines",
+                 "outputFields" => %{"accepted" => "boolean", "feedback" => "string"}
+               }
+             ]
+           }
+
+    refute Map.has_key?(completion, "tools")
+
+    plan =
+      update_in(checklist_plan()["nodes"], fn nodes ->
+        Enum.map(nodes, fn
+          %{"id" => "review"} = node -> Map.put(node, "suggestedRoleKey", 1)
+          %{"id" => "draft"} = node -> Map.put(node, "suggestedRoleKey", 999)
+          %{"type" => "input"} = node -> Map.put(node, "suggestedRoleKey", 1)
+          node -> node
+        end)
+      end)
+
+    send(fixture, {:reply, JSON.encode!(plan)})
+    assert %{status: 200, body: %{"result" => draft}} = Task.await(result, 2_000)
+    assert draft["roleSuggestions"] == %{"review" => 1}
+
+    review = node(draft, "review")["data"]
+    assert is_binary(review["systemPrompt"])
+    assert review["outputSchema"]["required"] == ["accepted", "feedback"]
+    refute Map.has_key?(review, "roleId")
+    refute Map.has_key?(review, "suggestedRoleKey")
+  end
+
   test "planning rejects malformed JSON, unbounded cycles and resource assignments" do
     model = serve({ModelFixture, self()})
     server = serve({RedRed.Router, "test-token"})

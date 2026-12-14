@@ -119,12 +119,15 @@ async fn plan_workflow(
     backend: State<'_, Service>,
     config: Value,
     goal: String,
+    role_candidates: Option<Vec<Value>>,
     locale: Locale,
 ) -> Result<Value, String> {
     backend
         .preview(
             WORKFLOW_PLAN,
-            json!({ "config": config, "goal": goal, "locale": locale }),
+            json!({
+                "config": config, "goal": goal, "locale": locale, "roleCandidates": role_candidates
+            }),
             locale,
         )
         .await

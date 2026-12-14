@@ -5,6 +5,7 @@ import { resolveAgent } from './agentRoles';
 import { LocalizedError, getLocale, getMessages } from './i18n';
 import { createId, normalizeWorkflow, parseWorkflow, serializeWorkflow } from './workflowFile';
 import type { WorkflowRunOptions } from './workflowLinks';
+import { fitsPlannedOutput, requiredOutputFields } from './workflowPlan';
 
 function agentConfig(data: AgentNodeData, allowUnavailableModel = false) {
   const modelInfo = useSystemStore.getState().getModelById(data.modelId);
@@ -75,7 +76,7 @@ export function executeAgent(data: AgentNodeData, userMessage: string, projectId
   return invoke<AgentResult>('execute_agent_node', { config: agentConfig(data), userMessage, projectId, locale: getLocale() });
 }
 
-export async function planWorkflow(modelId: string, goal: string) {
+export async function planWorkflow(modelId: string, goal: string, roles: readonly AgentRole[]) {
   const selected = useSystemStore.getState().getModelById(modelId);
   if (!selected) throw new LocalizedError(({ workflowPlanner }) => workflowPlanner.modelUnavailable);
 
@@ -84,11 +85,27 @@ export async function planWorkflow(modelId: string, goal: string) {
     apiKey: selected.provider.apiKey.trim(),
     baseUrl: selected.provider.baseURL?.trim() || undefined,
   };
-  const workflow = normalizeWorkflow(await invoke('plan_workflow', { config, goal, locale: getLocale() }));
-  const nodes = workflow.nodes.map((node) => node.type === 'agent'
-    ? { ...node, data: { ...node.data, modelId } }
-    : node);
-  return { ...workflow, nodes };
+  const roleCandidates = roles.map(({ name, data }, index) => ({
+    key: index + 1,
+    name,
+    description: data.role,
+    outputFields: Object.fromEntries(requiredOutputFields(data.outputSchema)),
+  }));
+  const response = await invoke<{ roleSuggestions?: Record<string, unknown> }>('plan_workflow', {
+    config, goal, roleCandidates, locale: getLocale(),
+  });
+  const workflow = normalizeWorkflow(response);
+  const roleSuggestions = new Map<string, string>();
+  const nodes = workflow.nodes.map((node) => {
+    if (node.type !== 'agent') return node;
+    if ('roleId' in node.data) throw new LocalizedError(({ workflowPlanner }) => workflowPlanner.invalidDraft);
+
+    const key = response.roleSuggestions?.[node.id];
+    const role = typeof key === 'number' && Number.isInteger(key) && key > 0 ? roles[key - 1] : undefined;
+    if (role && fitsPlannedOutput(role, node.data.outputSchema)) roleSuggestions.set(node.id, role.id);
+    return { ...node, data: { ...node.data, modelId } };
+  });
+  return { workflow: { ...workflow, nodes }, roleSuggestions };
 }
 
 type ProviderConnection = { apiKey: string; baseUrl?: string };
