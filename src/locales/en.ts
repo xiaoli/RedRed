@@ -154,6 +154,7 @@ export const en = {
     roleDataHint: 'Suggestions send role names, descriptions, and required output fields to the planning model.',
     suggestedRole: (name: string) => 'Suggestion “' + name + '”',
     useSuggestedRole: (name: string) => 'Use suggested role “' + name + '”',
+    useSuggestedRoles: (count: number) => `Use ${count} remaining compatible ${count === 1 ? 'suggestion' : 'suggestions'}`,
     incompatibleRole: (name: string) => name + ' (incompatible with the condition output)',
     roleUnavailable: 'Role unavailable',
     invalidBindings: 'A selected role has changed. Choose a compatible role or use an independent Agent before adding the draft.',

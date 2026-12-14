@@ -59,9 +59,18 @@ export function WorkflowPlannerDialog({ projects, initialProjectId, onClose, onS
   const canPlan = desktop && available && !!project && !!goal.trim() && !planning;
   const preview = showPreview ? draft : null;
   const boundRoles = new Map<string, AgentRole>();
+  const compatibleSuggestions = new Map<string, AgentRole>();
   let invalidBindings = false;
   let invalidRoleNames = false;
   if (preview) {
+    for (const [nodeId, roleId] of preview.roleSuggestions) {
+      const node = preview.workflow.nodes.find(({ id }) => id === nodeId);
+      const role = roles.find(({ id }) => id === roleId);
+      if (node?.type === 'agent' && !('roleId' in node.data) && role && fitsPlannedOutput(role, node.data.outputSchema) &&
+          !preview.roleChoices.has(nodeId)) {
+        compatibleSuggestions.set(nodeId, role);
+      }
+    }
     for (const [nodeId, choice] of preview.roleChoices) {
       if (choice.kind === 'new') {
         if (!choice.name.trim()) invalidRoleNames = true;
@@ -111,6 +120,18 @@ export function WorkflowPlannerDialog({ projects, initialProjectId, onClose, onS
       const roleChoices = new Map(current.roleChoices);
       if (choice) roleChoices.set(nodeId, choice);
       else roleChoices.delete(nodeId);
+      return { ...current, roleChoices };
+    });
+  }
+
+  function useSuggestedRoles() {
+    setError(null);
+    setDraft((current) => {
+      if (!current) return current;
+      const roleChoices = new Map(current.roleChoices);
+      for (const [nodeId, role] of compatibleSuggestions) {
+        roleChoices.set(nodeId, { kind: 'existing', roleId: role.id });
+      }
       return { ...current, roleChoices };
     });
   }
@@ -209,7 +230,8 @@ export function WorkflowPlannerDialog({ projects, initialProjectId, onClose, onS
           {invalidRoleNames && <p id="workflow-planner-role-name-error" role="alert" className="text-sm text-red-800">{text.missingRoleName}</p>}
           {planning && <p role="status" className="text-sm text-slate-700">{text.generating}</p>}
           {preview && <WorkflowPlanPreview key={preview.workflow.id} draft={preview} roles={roles} boundRoles={boundRoles}
-            disabled={planning} onChooseRole={chooseRole} />}
+            compatibleSuggestions={compatibleSuggestions} disabled={planning} onChooseRole={chooseRole}
+            onUseSuggestedRoles={useSuggestedRoles} />}
         </div>
         <footer className="flex flex-wrap items-center justify-end gap-2 border-t border-slate-200 px-5 py-3">
           {preview && (
@@ -251,11 +273,13 @@ interface WorkflowPlanPreviewProps {
   draft: WorkflowDraft;
   roles: readonly AgentRole[];
   boundRoles: ReadonlyMap<string, AgentRole>;
+  compatibleSuggestions: ReadonlyMap<string, AgentRole>;
   disabled: boolean;
   onChooseRole: (nodeId: string, choice?: PlannedRoleChoice) => void;
+  onUseSuggestedRoles: () => void;
 }
 
-function WorkflowPlanPreview({ draft, roles, boundRoles, disabled, onChooseRole }: WorkflowPlanPreviewProps) {
+function WorkflowPlanPreview({ draft, roles, boundRoles, compatibleSuggestions, disabled, onChooseRole, onUseSuggestedRoles }: WorkflowPlanPreviewProps) {
   const { workflow, roleSuggestions, roleChoices } = draft;
   const { workflowPlanner: text, canvas, node: nodeText } = useMessages();
   const inspectFieldId = useId();
@@ -299,7 +323,15 @@ function WorkflowPlanPreview({ draft, roles, boundRoles, disabled, onChooseRole 
   return (
     <section aria-label={text.preview} className="space-y-3">
       <div>
-        <h3 className="break-words font-semibold text-slate-900">{workflow.metadata.name}</h3>
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <h3 className="break-words font-semibold text-slate-900">{workflow.metadata.name}</h3>
+          {compatibleSuggestions.size > 0 && (
+            <button type="button" disabled={disabled} onClick={onUseSuggestedRoles}
+              className="shrink-0 text-left text-sm font-medium text-blue-700 hover:underline disabled:opacity-50">
+              {text.useSuggestedRoles(compatibleSuggestions.size)}
+            </button>
+          )}
+        </div>
         <p className="mt-1 break-words text-sm text-slate-600">{workflow.metadata.description}</p>
       </div>
       <div className="grid gap-3 md:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">

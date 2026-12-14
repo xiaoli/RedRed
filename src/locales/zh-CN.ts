@@ -158,6 +158,7 @@ export const zhCN: typeof en = {
     roleDataHint: '规划模型会收到角色的名称、描述和必须输出的字段。',
     suggestedRole: (name) => '推荐「' + name + '」',
     useSuggestedRole: (name) => '使用推荐角色「' + name + '」',
+    useSuggestedRoles: (count) => `采用其余 ${count} 个兼容的角色推荐`,
     incompatibleRole: (name) => name + '（输出与条件节点不兼容）',
     roleUnavailable: '角色不可用',
     invalidBindings: '所选角色已变更。请重新选择兼容角色或使用独立 Agent，再添加草稿。',
